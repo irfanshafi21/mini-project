@@ -92,7 +92,7 @@ The selected syllabus content guides question generation. The app skips book nam
 | **1. Inspect** | The website sends the selected file to the backend. | Readable text, detected unit numbers and topics. The unit choices are based on the uploaded syllabus. |
 | **2. Configure** | You choose units and paper requirements. | A list of question slots, each with its marks, question style, Bloom level and difficulty. |
 | **3. Find evidence** | The question maker looks up the assigned topic. | BM25 ranks passages from that unit so the prompt has relevant syllabus wording to use. |
-| **4. Draft** | Gemini or Groq writes the question text. | Structured question data, including the topic, subtopic and any needed problem data. |
+| **4. Draft** | The configured Gemini, Groq or Cerebras provider writes the question text. | Structured question data, including the topic, subtopic and any needed problem data. |
 | **5. Check** | The backend checks the draft against the request. | Question count, marks, units, topic wording, Bloom level, question style, and objective-question fields. |
 | **6. Save and review** | The website displays the paper. | A stored-paper record, followed by the preview where you can review, edit and export. |
 
@@ -109,7 +109,7 @@ flowchart TB
   Scope --> Search[BM25 ranks passages inside the assigned unit]
   Search --> Prompt[Build one structured request using topic, evidence and slot rules]
   Prompt --> Provider{Which provider is configured?}
-  Provider -->|Primary| AI[Gemini or Groq API]
+  Provider -->|Primary| AI[Gemini, Groq or Cerebras API]
   Provider -. configured fallback if the primary service fails .-> Backup[Optional fallback API]
   AI --> Normalize[Parse and normalize the response]
   Backup --> Normalize
@@ -121,7 +121,7 @@ flowchart TB
 ~~~
 
 - **BM25** is built-in text search. It finds syllabus lines related to a question topic.
-- **Gemini or Groq** is the online AI service that writes the question wording. Its key belongs in the backend settings, never in the website code or GitHub.
+- **Gemini, Groq or Cerebras** is the online AI service that writes the question wording. Its key belongs in the backend settings, never in the website code or GitHub.
 - **Local ML** means small classifiers included in this project. They help label topic types and Bloom levels. They are not a local ChatGPT-style writer.
 - **Checks** look for things such as question count, marks, selected units, Bloom words, required numerical data and repeated wording. Passing these checks does not prove that every question is factually correct. A teacher still needs to review the paper.
 
@@ -171,7 +171,7 @@ flowchart LR
   D --> E[New classifier is kept if checks pass]
 ~~~
 
-This learning can update the small classifiers in this project. It does **not** train Gemini or Groq, and it does not automatically make every question more accurate. Questions reviewed by subject teachers are more useful learning examples.
+This learning can update the small classifiers in this project. It does **not** train Gemini, Groq or Cerebras, and it does not automatically make every question more accurate. Questions reviewed by subject teachers are more useful learning examples.
 
 ## Bloom levels and difficulty
 
@@ -220,7 +220,7 @@ The paper preview below shows a **CO1** course-outcome label beside each Bloom l
 - **Node.js** to run the website and backend.
 - **PostgreSQL** to store subjects, questions and saved papers.
 - **Java JDK 17 or newer** for marks and paper planning.
-- **A Gemini or Groq API key** and internet access to write syllabus questions.
+- **A Gemini, Groq or Cerebras API key** and internet access to write syllabus questions.
 - **Python 3** only when retraining the small local classifiers.
 
 ### 1. Get the code and create a database
@@ -247,13 +247,19 @@ Open **backend/.env** and fill in your own private values:
 ~~~dotenv
 DATABASE_URL=postgresql://postgres:YOUR_DATABASE_PASSWORD@localhost:5432/questionbank
 PORT=4000
-AI_PROVIDER=gemini
-AI_FALLBACK_PROVIDER=
+AI_PROVIDER=groq
+AI_FALLBACK_PROVIDER=gemini
+GROQ_API_KEY=your_private_key
+GROQ_MODEL=openai/gpt-oss-20b
 GEMINI_API_KEY=your_private_key
 GEMINI_MODEL=gemini-3.8-flash
+# Optional Cerebras keys. Use AI_PROVIDER=cerebras only after they pass a live check.
+CEREBRAS_API_KEY=your_private_key
+CEREBRAS_API_KEY_FALLBACK_1=another_private_key
+CEREBRAS_MODEL=qwen-3.8-27b
 ~~~
 
-For Groq, set **AI_PROVIDER=groq** and add **GROQ_API_KEY** and **GROQ_MODEL**. Optional extra keys are listed in **backend/.env.example**. Never share or commit the real **.env** file.
+The backend tries the provider named by **AI_PROVIDER** first and the provider named by **AI_FALLBACK_PROVIDER** if generation fails. It supports Gemini, Groq and Cerebras, with two Cerebras key slots. Set **AI_PROVIDER=cerebras** after both the selected Cerebras model and credentials pass a live generation check. Optional slots are listed in **backend/.env.example**. Never share or commit the real **.env** file.
 
 Initialize the database and start the backend:
 
@@ -333,7 +339,7 @@ sequenceDiagram
   participant Web as Website
   participant Server as Backend
   participant Search as Syllabus search
-  participant AI as Gemini or Groq
+  participant AI as Gemini, Groq or Cerebras
   participant DB as PostgreSQL
   Teacher->>Web: Upload syllabus and choose settings
   Web->>Server: Send the syllabus and settings
@@ -360,7 +366,7 @@ erDiagram
 flowchart LR
   File[Your syllabus file] -->|Sent for inspection and generation| Backend[Backend]
   Backend -->|Extracted text kept briefly for the current flow| Cache[Short-lived server cache]
-  Backend -->|Topic evidence and question instructions| AI[Configured Gemini or Groq service]
+  Backend -->|Topic evidence and question instructions| AI[Configured Gemini, Groq or Cerebras service]
   Backend -->|Finished paper and questions| DB[(PostgreSQL)]
   DB --> Stored[Stored papers]
   DB --> Bank[Question bank only when you choose Add to question bank]

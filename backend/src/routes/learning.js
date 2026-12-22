@@ -43,7 +43,9 @@ router.post('/reviews',async(req,res)=>{
 });
 function runTrainer(input,output){
   return new Promise((resolve,reject)=>{
-    const child=spawn(process.env.PYTHON_COMMAND || 'python',[trainer,'--reviews',input,'--output',output],{windowsHide:true});
+    const command=process.env.PYTHON_COMMAND || (process.platform==='win32'?'py':'python3');
+    const prefix=process.env.PYTHON_COMMAND?[]:(process.platform==='win32'?['-3']:[]);
+    const child=spawn(command,[...prefix,trainer,'--reviews',input,'--output',output],{windowsHide:true});
     let stdout='',stderr='';
     const timer=setTimeout(()=>{child.kill();reject(new HttpError(503,'Training timed out. The active model was kept.'));},60000);
     child.stdout.on('data',b=>{stdout+=b;if(stdout.length>100000){child.kill();}});

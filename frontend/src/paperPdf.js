@@ -1,4 +1,4 @@
-import { plainText, questionBlocks, bloomLabel } from './paperText.js'
+import { plainText, questionBlocks, bloomLabel, paperSubject, sectionQuestions } from './paperText.js'
 import notoSansUrl from './assets/NotoSans-Regular.ttf?url'
 
 const pdfText = value => plainText(value).replace(/[−–—]/g, '-')
@@ -34,8 +34,8 @@ export async function createPaperPdf(paper, fontBase64) {
   } else {
     doc.setFont('helvetica', 'normal')
   }
-  const title=pdfText(paper.title || 'Question paper'), subject=pdfText((paper.subject || 'GENERAL').replaceAll('_',' '))
-  doc.setProperties({title,subject,creator:'Question Bank'})
+  const title=pdfText(paper.title || 'Question paper'), subject=pdfText(paperSubject(paper))
+  doc.setProperties({title,subject,creator:'Paper Pilot'})
   let y=25,number=0
   const questionX=34,questionWidth=136,boxX=34,boxWidth=148,boxTextX=38,boxTextWidth=140
   function page() {doc.addPage();y=20;doc.setFont(bodyFont,'normal');doc.setFontSize(9);doc.setTextColor(90,110,130);doc.text('QUESTION PAPER - CONTINUED',20,y);y+=12}
@@ -71,6 +71,9 @@ export async function createPaperPdf(paper, fontBase64) {
         block.relations.forEach(relation=>{
           height+=schemaCardLayout(relation).height+3
         })
+      } else if(block.type==='subpart') {
+        doc.setFontSize(11)
+        height+=doc.splitTextToSize(pdfText(`(${block.label}) ${block.content}`),questionWidth-10).length*6+2
       } else if(block.type==='code') {
         doc.setFont('courier','normal');doc.setFontSize(8.5)
         const wrapped=doc.splitTextToSize(pdfText(block.content),boxTextWidth)
@@ -110,6 +113,9 @@ export async function createPaperPdf(paper, fontBase64) {
           })
           y=top+height+8
         })
+      } else if(block.type==='subpart') {
+        lines(`(${block.label}) ${block.content}`,11,questionWidth-10,questionX+10,6)
+        y+=2
       } else if(block.type==='code') {
         const label=pdfText(block.label);doc.setFont('courier','normal');doc.setFontSize(8.5)
         const wrapped=doc.splitTextToSize(pdfText(block.content),boxTextWidth)
@@ -135,14 +141,19 @@ export async function createPaperPdf(paper, fontBase64) {
   doc.setDrawColor(82,110,130);doc.setLineWidth(0.5);doc.line(18,y,192,y);y+=11
   const marks=[...new Set(paper.questions.map(q=>q.marks))].sort((a,b)=>a-b)
   marks.forEach((mark,index)=>{
-    const questions=paper.questions.filter(q=>q.marks===mark)
+    const questions=sectionQuestions(paper.questions,mark)
     space(50);doc.setFillColor(241,247,252);doc.roundedRect(18,y-5,174,11,2,2,'F');doc.setDrawColor(92,154,197);doc.setLineWidth(1);doc.line(18.5,y-4,18.5,y+5)
     doc.setTextColor(49,95,128);doc.setFontSize(11)
     doc.text(`Section ${String.fromCharCode(65+index)} - ${mark} ${mark===1?'mark':'marks'}`,22,y+1);y+=14
     for(const q of questions) {
       const blocks=getQuestionBlocks(q)
       space(Math.max(18,estimateQuestionHeight(q,blocks)+2));doc.setFont(bodyFont,'normal');doc.setTextColor(30,46,60);doc.setFontSize(11)
-      doc.text(`${++number}.`,29,y,{align:'right'});doc.setFontSize(8);doc.setTextColor(82,109,126);doc.text(`CO${q.unit || '—'}`,177,y,{align:'center'});doc.setFontSize(9);doc.setTextColor(49,95,128);doc.text(bloomLabel(q),190,y,{align:'right'});doc.setFontSize(11);doc.setTextColor(30,46,60);y+=2
+      doc.text(`${++number}.`,29,y,{align:'right'})
+      doc.setFontSize(8);doc.setTextColor(82,116,140);doc.setDrawColor(217,231,240);doc.setFillColor(241,247,251);doc.setLineWidth(.25)
+      const coLabel=`CO${q.unit || '—'}`, coWidth=Math.max(8,doc.getTextWidth(coLabel)+3)
+      doc.roundedRect(179-coWidth/2,y-4.2,coWidth,5.8,1.2,1.2,'FD')
+      doc.text(coLabel,179,y-.25,{align:'center'})
+      doc.setFontSize(9);doc.setTextColor(49,95,128);doc.text(bloomLabel(q),190,y,{align:'right'});doc.setFontSize(11);doc.setTextColor(30,46,60);y+=2
       drawQuestion(q,blocks)
       y+=4
     }

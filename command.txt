@@ -1,0 +1,6 @@
+cd backend
+npm.cmd start
+
+
+cd frontend
+npm.cmd run dev

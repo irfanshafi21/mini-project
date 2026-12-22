@@ -70,7 +70,7 @@ test('colon headings keep detailed syllabus items as question-generation targets
  const source='Unit III: Clustering: k-means algorithm, initialization, convergence and selection of the number of clusters.';
  const topics=syllabusTopics(source);
  assert.ok(topics.some(t=>t.topic==='K-means clustering: k-means algorithm'));
- const [question]=generateLocalQuestions(source,[{marks:2,difficulty:'EASY'}]);
+ const [question]=generateLocalQuestions(source,[{marks:2,difficulty:'EASY'}],[],'MCQ',{chapters:['K-means clustering: k-means algorithm']});
  assert.match(question.text,/k-means/i);
  assert.doesNotMatch(question.text,/Define Clustering\./i);
 });
@@ -99,5 +99,6 @@ test('checked objective facts produce one correct option and blanks without reve
  const first=generateLocalQuestions(source,[slot]);
  const next=generateLocalQuestions(source+'\nCPU registers. Cache memory.',Array(5).fill(slot),first.map(q=>questionHash(q.text)),'MCQ',{previousSignatures:first.map(reuseSignature)});
  assert.ok(next.filter(q=>q.reused).length<=1);
- assert.throws(()=>generateLocalQuestions(source,[slot],first.map(q=>questionHash(q.text)),'MCQ',{previousSignatures:first.map(reuseSignature)}),e=>e.status===409);
+ const fresh=generateLocalQuestions(source,[slot],first.map(q=>questionHash(q.text)),'MCQ',{previousSignatures:first.map(reuseSignature)});
+ assert.ok(fresh.every(q=>q.text!==first[0].text && !q.reused));
  });

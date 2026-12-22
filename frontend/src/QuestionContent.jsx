@@ -12,9 +12,11 @@ export default function QuestionContent({ question, includeBloom = true }) {
             <div className="question-schema-columns">{relation.columns.map((column, columnIndex) => <span key={`${column}-${columnIndex}`}>{column}</span>)}</div>
           </div>)}
         </div>
+      : block.type === 'subpart'
+        ? <div className="question-subpart-row" key={index}><span>({block.label})</span><p>{block.content}</p></div>
       : block.type === 'code'
         ? <div className="question-data-block" key={index}><span>{block.label}</span><pre>{block.content}</pre></div>
-        : <p className="question-text-block" key={index}>{block.content}</p>)}
+        : <p className={`question-text-block${/^\([a-d]\)\s/i.test(block.content) ? ' question-subpart' : ''}`} key={index}>{block.content}</p>)}
     {options.length > 0 && <ol className="question-options" type="A">{options.map((option, index) => <li key={index}>{plainText(option)}</li>)}</ol>}
     {includeBloom && question.bloomLevel && <span className="question-content-bloom">{bloomLabel(question)}</span>}
   </div>

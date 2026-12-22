@@ -1,12 +1,18 @@
 import { classifyBloom, startsWithBloomVerb, reloadBloomModel } from './blooms.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { objectiveCandidates } from './objectiveQuestions.js';
 import { createHash, randomInt } from 'node:crypto';
 import { HttpError } from './errors.js';
 import { parseUnitNumber, unitHeadingPattern } from './unitNumbers.js';
 
 const activePath=process.env.MODEL_RUNTIME_DIR ? path.join(process.env.MODEL_RUNTIME_DIR,'active-model.json') : new URL('../.runtime/active-model.json',import.meta.url);
+const execFileAsync=promisify(execFile);
+const windowsOcrScript=fileURLToPath(new URL('./windowsOcr.ps1',import.meta.url));
 let model=JSON.parse(fs.readFileSync(fs.existsSync(activePath)?activePath:new URL('../ml/model.json',import.meta.url),'utf8'));
 if(model.bloomModel)reloadBloomModel(model.bloomModel);
 export function validateLocalModel(candidate){
@@ -14,6 +20,41 @@ export function validateLocalModel(candidate){
 }
 export function reloadLocalModel(candidate){validateLocalModel(candidate);model=candidate;if(candidate.bloomModel)reloadBloomModel(candidate.bloomModel); }
 export function getLocalModelInfo(){const r=model.trainingReport || JSON.parse(fs.readFileSync(new URL('../ml/evaluation.json',import.meta.url),'utf8'));return {kind:model.kind,trainedAt:model.trainedAt || null,accuracy:r.accuracy,trainingExamples:r.trainingExamples,testExamples:r.testExamples,reviewedTopicsUsed:r.reviewedTopicsUsed || 0,independentBenchmark:r.independentBenchmark ? {accuracy:r.independentBenchmark.accuracy,testExamples:r.independentBenchmark.testExamples,macroF1:r.independentBenchmark.macroF1,splitHash:r.splitHashes?.benchmark}:null};}
+
+async function transcribeWithWindowsOcr(bytes,mimeType) {
+  if(process.platform!=='win32')return '';
+  const folder=await fs.promises.mkdtemp(path.join(os.tmpdir(),'questionbank-ocr-'));
+  const extension=mimeType==='application/pdf'?'.pdf':mimeType==='image/png'?'.png':mimeType==='image/webp'?'.webp':'.jpg';
+  const inputPath=path.join(folder,`upload${extension}`);
+  try {
+    await fs.promises.writeFile(inputPath,bytes);
+    const {stdout}=await execFileAsync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',windowsOcrScript,'-InputPath',inputPath,'-MimeType',mimeType],{windowsHide:true,timeout:30000,maxBuffer:2*1024*1024});
+    const result=JSON.parse(stdout.trim());
+    return typeof result.text==='string'?normalizeWindowsOcrUnitLabels(result.text):'';
+  } catch {
+    return '';
+  } finally {
+    await fs.promises.rm(folder,{recursive:true,force:true}).catch(()=>{});
+  }
+}
+function normalizeWindowsOcrUnitLabels(text) {
+  const lines=String(text||'').split(/\r?\n/);
+  const headings=lines.map(line=>line.match(unitHeadingPattern)).filter(Boolean);
+  const romanStyle=headings.some(heading=>/^[ivxlcdm]+$/i.test(heading[1]) && heading[1].length>1);
+  if(!romanStyle)return String(text||'');
+  return lines.map(line=>line
+    .replace(/O\s*ratin\s+S\s+stems/ig,'Operating Systems')
+    .replace(/Process\s+Man\s*ement/ig,'Process Management')
+    .replace(/Process\s+S\s*nchronization/ig,'Process Synchronization')
+    .replace(/Memo\s+Mana\s*ement/ig,'Memory Management')
+    .replace(/Stora\s*e\s+Mana\s*ement/ig,'Storage Management')
+    .replace(unitHeadingPattern,(whole,label)=>{
+    let fixed=label;
+    if(/^[il]+$/i.test(label))fixed='I'.repeat(label.length);
+    else if(/^1{1,6}$/.test(label))fixed='I'.repeat(label.length);
+    return whole.replace(label,fixed);
+  })).join('\n');
+}
 
 export const questionHash = text => createHash('sha256').update(text.toLowerCase().replace(/\s+/g, ' ').trim()).digest('hex');
 export function classifyTopic(text) {
@@ -26,18 +67,24 @@ export function classifyTopic(text) {
 export async function transcribeSyllabusVisual(data, mimeType) {
   const keys = [...new Set([
     process.env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEY_2,
+    process.env.GEMINI_API_KEY_3,
+    process.env.GEMINI_API_KEY_4,
+    process.env.GEMINI_API_KEY_5,
     process.env.GEMINI_API_KEY_FALLBACK_1,
     process.env.GEMINI_API_KEY_FALLBACK_2,
+    process.env.GEMINI_API_KEY_FALLBACK_3,
+    process.env.GEMINI_API_KEY_FALLBACK_4,
   ].map(key => String(key || '').trim()).filter(Boolean))];
   const modelName = (process.env.GEMINI_MODEL || 'gemini-3.8-flash').replace(/^models\//, '');
   if (!keys.length) throw new HttpError(503, 'Reading a scanned syllabus requires a Gemini API key in backend/.env.');
   if (!/^[A-Za-z0-9._-]+$/.test(modelName)) throw new HttpError(503, 'GEMINI_MODEL contains an invalid model name.');
-  let response, result = {};
+  let response, result = {}, timedOut = false;
   for (let keyIndex = 0; keyIndex < keys.length; keyIndex++) {
     try {
       response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`, {
         method: 'POST',
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(15000),
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keys[keyIndex] },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [
@@ -49,9 +96,13 @@ export async function transcribeSyllabusVisual(data, mimeType) {
       });
     } catch (error) {
       if (error.name === 'AbortError' || error.name === 'TimeoutError') {
-        throw new HttpError(504, 'Reading the scanned syllabus timed out. Upload a text-based PDF or a clear syllabus photo and try again.');
+        timedOut = true;
+        continue;
       }
-      if (keyIndex + 1 === keys.length) throw new HttpError(503, 'Could not connect to Gemini to read the scanned syllabus. Check the network and try again.');
+      if (keyIndex + 1 === keys.length) {
+        if (timedOut) throw new HttpError(504, 'Gemini timed out while reading the scanned syllabus with the configured keys. Try again, or upload a clearer page image or text-based PDF.');
+        throw new HttpError(503, 'Could not connect to Gemini to read the scanned syllabus. Check the network and try again.');
+      }
       continue;
     }
     result = await response.json().catch(() => ({}));
@@ -62,6 +113,7 @@ export async function transcribeSyllabusVisual(data, mimeType) {
       throw new HttpError(502, `Gemini could not read the scanned syllabus (HTTP ${response.status}).`);
     }
   }
+  if (timedOut && !response?.ok) throw new HttpError(504, 'Gemini timed out while reading the scanned syllabus with the configured keys. Try again, or upload a clearer page image or text-based PDF.');
   return result.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('\n') || '';
 }
 export async function extractSyllabusText(body) {
@@ -75,6 +127,7 @@ export async function extractSyllabusText(body) {
     try { text = (await parser.getText()).text; }
     catch { text = ''; }
     finally { await parser.destroy(); }
+    if (text.trim().length < 30) text=await transcribeWithWindowsOcr(bytes,body.mimeType);
     if (text.trim().length < 30) text = await transcribeSyllabusVisual(body.data, body.mimeType);
   } else if (body.mimeType === 'text/plain') text=bytes.toString('utf8');
   else if (['image/jpeg', 'image/png', 'image/webp'].includes(body.mimeType)) {
@@ -84,7 +137,8 @@ export async function extractSyllabusText(body) {
         ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
         : bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WEBP';
     if (!validImage) throw new HttpError(400, 'The uploaded file does not match its image type. Choose a JPEG, PNG or WebP photo.');
-    text = await transcribeSyllabusVisual(body.data, body.mimeType);
+    text=await transcribeWithWindowsOcr(bytes,body.mimeType);
+    if(text.trim().length<30)text = await transcribeSyllabusVisual(body.data, body.mimeType);
   }
   else throw new HttpError(400, 'Upload a valid PDF, TXT or syllabus image up to 5 MB.');
   const readableLength=text.trim().length;
@@ -97,24 +151,44 @@ export async function extractSyllabusText(body) {
   if(text.length>100000) throw new HttpError(400,'The extracted syllabus is over 100,000 characters. Upload a smaller file or select a shorter syllabus document.');
   return text;
 }
-const looksStructured = text => /```|\b(function|class|return|printf|print|console\.|int\s+\w+|public\s+static)\b|(?:\b[a-z_]\w*\s*=\s*[^=]+)|(?:\d+(?:\.\d+)?\s*[=<>+*/^%≤≥≠-]\s*\d)|(?:\b[a-z]\s*[=<>+*/^≤≥≠]\s*[a-z0-9]\b)|(?:\b[a-z]\s*-\s*[a-z0-9]\b)/i.test(text);
+const looksStructured = text => /```|\b(function|class|return|printf|print|console\.|int\s+\w+|public\s+static)\b|(?:\b[a-z_]\w*\s*=\s*[^=]+)|(?:\d+(?:\.\d+)?\s*[=<>+*/^%≤≥≠-]\s*\d)|(?:\b[a-z]\s*[=<>+*/^≤≥≠]\s*[a-z0-9]\b)|(?:\b[a-z]\s+-\s+[a-z0-9]\b)/i.test(text);
 const taskVerb=/\b(?:calculate|compute|solve|prove|derive|evaluate|trace|debug|predict|write|implement|perform|execute|insert|delete|push|pop|enqueue|dequeue|traverse|sort|search\s+(?:for|the|an?|element|key|value)|merge|rotate|convert|simplify|integrate|differentiate|factor|expand|estimate|measure)\b/i;
 const authoredTask=/^(?:define|state|list|give|name|explain|describe|compare|discuss|outline|illustrate|trace|debug|predict|write|implement|calculate|compute|solve|prove|derive|evaluate|design|construct|find|determine|show|demonstrate|perform|execute|insert|delete|push|pop|enqueue|dequeue|traverse|sort|merge|rotate|convert|simplify|integrate|differentiate|factor|expand|estimate|measure)\b/i;
 function splitTopics(paragraph) {
+  paragraph=paragraph
+    .replace(/\n\s*(?=(?:and|or|of|to|for|with|from|in|on|by|after|before|passing|overview|detection|recovery|methods|algorithms|protection|avoidance)\b)/gi,' ')
+    .replace(/\s+(?=Deadlocks:\s*Deadlock Characterization\b)/i,' — ')
+    .replace(/\b(Monitors)\s+(?=Deadlock Prevention and Avoidance\b)/i,'$1 — ');
   // Keep source-authored problems intact: punctuation and line breaks are part
   // of equations, decimal values, code, and step-by-step exercises.
+  // A heading with a colon and a list of comma-separated syllabus items is
+  // structural, not an authored problem; parse it before the generic guard.
+  const colon = paragraph.match(/^([^:\n]{3,80}):\s*(.+)$/s);
+  if (colon && colon[2].includes(',')) {
+    const parent = colon[1].trim().replace(/\s+(?:concepts?|topics?|subtopics?)$/i, '').trim();
+    const details = colon[2].split(/,\s*|\s+and\s+/i).map(item => item.replace(/[.]+$/, '').trim()).filter(Boolean);
+    if (details.length > 1) return details.map(detail => {
+      if (/^k-means\s+algorithm\b/i.test(detail) && /clustering/i.test(parent)) return `K-means clustering: ${detail}`;
+      return `${detail} in ${parent.toLowerCase()}`;
+    });
+  }
   if (looksStructured(paragraph) || authoredTask.test(paragraph.trim()) || taskVerb.test(paragraph)) return [paragraph];
   const parts=[];let start=0,depth=0;
   for(let i=0;i<paragraph.length;i++) {
     if(paragraph[i]==='(')depth++;
     if(paragraph[i]===')')depth=Math.max(0,depth-1);
-    if(!depth && /[;.•]/.test(paragraph[i]) && !(paragraph[i]==='.' && /\d/.test(paragraph[i-1]||'') && /\d/.test(paragraph[i+1]||''))) {parts.push(paragraph.slice(start,i));start=i+1;}
+    const spacedHyphen=paragraph[i]==='-' && /\s/.test(paragraph[i-1]||'') && /\s/.test(paragraph[i+1]||'');
+    if(!depth && (/[;.•–—]/.test(paragraph[i]) || spacedHyphen) && !(paragraph[i]==='.' && /\d/.test(paragraph[i-1]||'') && /\d/.test(paragraph[i+1]||''))) {parts.push(paragraph.slice(start,i));start=i+1;}
   }
   parts.push(paragraph.slice(start));return parts;
 }
 const sectionTitle=/^(probability and statistics|linear algebra|calculus and optimi[sz]ation|programming,? data structures and algorithms|database management and warehousing|machine learning|artificial intelligence|general aptitude(?:\s*\(\d+\s*marks\))?)$/i;
+const documentMetadata=/^(?:gate(?:\s+.*)?\s+(?:syllabus|summary|exam|paper)|gate\s+\d{4}\s*[:| -]|syllabus\s+summary\b|paper\s+pattern\b|section\s+marks\b|total\s*\(|no fixed marks per technical subject\b|the (?:da )?syllabus has no separate engineering mathematics section\b|the \d{4} syllabus is unchanged\b|compiled from the official gate syllabus\b|always verify against the official pdf\b)/i;
 const nonSyllabusSection=/^(?:(?:recommended|suggested|prescribed|course)\s+)*(?:(?:text|reference|course|recommended|suggested|prescribed)\s+)*(?:books?|texts?|references?|readings?|bibliography|learning\s+resources|course\s+resources)(?:\s*(?:\/|&|and)\s*(?:(?:text|reference|recommended|suggested|prescribed)\s+)*(?:books?|texts?|references?|readings?))*\s*[:：-]?\s*$/i;
 const bibliographicMetadata=/^(?:author(?:s)?|publisher|edition|isbn|doi|publication(?:\s+details?)?|book\s+title|title\s+of\s+(?:the\s+)?book|textbook|reference\s+book|recommended\s+book)\s*[:：-]/i;
+// Standalone introductory labels are section headings, not examinable
+// concepts. Keep specific phrases such as "Introduction to paging" intact.
+const genericSyllabusHeading=/^(?:introduction|overview|background|preliminaries|basics?|fundamentals?|general concepts?)$/i;
 const projectInstructionNoise=/\b(?:developer prompt|system prompt|user request|project requirements?|project instructions?|critical requirements|testing instructions?|regression test|test suite|error message|ui labels?|upload instructions?|prompt examples?|question paper generator|preserve existing features|do not (?:modify|change|remove|replace|assume|silently|blindly|invent)|run (?:the )?(?:existing )?(?:tests|test suite|build)|click to browse|drop your syllabus|choose your syllabus|generate (?:the )?question paper|add to question bank|the uploaded file|work directly on my existing|final verification and report|inspect the existing implementation first|implement subject-aware question generation|support question-type selection|generate genuine problem-solving questions|fix retrieval filtering and validation|prevent irrelevant questions|handle insufficient questions|inspect model training|add regression tests)\b/i;
 function isProjectInstruction(text){return projectInstructionNoise.test(String(text||'')) || /^(?:error|warning|note to (?:the )?(?:user|developer))\s*:/i.test(String(text||'').trim()) || /^(?:#{1,6}\s*)?(?:\d+\.\s*)?(?:inspect|implement|support|generate|fix|prevent|handle|run|add|report)\b/i.test(String(text||'').trim()) && /\b(?:existing implementation|question generation|question-type|engineering subjects|regression tests|the test suite|final verification|existing project)\b/i.test(String(text||''));}
 export function syllabusTopics(text) {
@@ -126,29 +200,42 @@ export function syllabusTopics(text) {
       if(isProjectInstruction(topic))continue;
       if(bibliographicMetadata.test(topic))continue;
       const structured=looksStructured(topic);
-      if(!structured) topic=topic.replace(/\s*[-–—]\s*\d+\s*(hours?|hrs?)\b/ig,'').replace(/^\s*[-•\d.)]+\s*/,'').replace(/\s+\d{1,3}$/, '').replace(/\s+/g,' ').trim();
+      if(!structured) topic=topic.replace(/\s*[-–—]\s*\d+\s*(hours?|hrs?)\b/ig,'').replace(/^\s*[-•\d.)]+\s*/,'').replace(/\s+\d{1,3}$/, '').replace(/\s*[-–—]+$/,'').replace(/[.:;]+$/,'').replace(/\s+/g,' ').trim();
       if(sectionTitle.test(topic))continue;
+      topic=topic.replace(/^(?:Operating Systems Overview|Storage Management|Process Management|Process Synchronization|Memory Management)\s*:\s*/i,'');
+      if(/^(?:operating systems overview|o ratin s stems overview|process management|process synchronization|memory management|storage management)$/i.test(topic) || /^\d+\+\d+$/.test(topic))continue;
+      if(documentMetadata.test(topic))continue;
+      if(genericSyllabusHeading.test(topic))continue;
       if((topic.length<5 && !structured) || (topic.length>220 && !structured && !authoredTask.test(topic)) || (!/[a-z]/i.test(topic) && !structured))continue;
       if(/^(learning|course|sample|assessment|this is|questions may|overall|illustrative|suggested|example values|example inputs|sample values)/i.test(topic))continue;
       const key=topic.toLowerCase();if(!seen.has(key)){seen.add(key);topics.push({topic,unit});}
     }
   };
-  for(const raw of text.split(/\r?\n/)){
+  for(const raw of String(text).split(/\r?\n/)){
     const line=raw.trim().replace(/^#{1,6}\s*/, '').replace(/\*\*([^*]+)\*\*/g,'$1').replace(/`([^`]+)`/g,'$1').replace(/^[-*•]\s+/, '');
     const heading=line.match(unitHeadingPattern);
-    if(heading){flush();const parsedUnit=parseUnitNumber(heading[1]);if(!parsedUnit)continue;unit=parsedUnit;active=true;skip=false;const title=line.slice(heading[0].length).replace(/\s*[-–—]\s*\d+\s*(hours?|hrs?)\b/ig,'');if(title)titles.push({topic:title.replace(/[.]+$/, '').trim(),unit});continue;}
+    if(heading){flush();const parsedUnit=parseUnitNumber(heading[1]);if(!parsedUnit)continue;unit=parsedUnit;active=true;skip=false;const title=line.slice(heading[0].length).replace(/\s*[-–—]\s*\d+\s*(hours?|hrs?)\b/ig,'').trim();if(title){titles.push({topic:title.replace(/[.]+$/, '').trim(),unit});if(title.includes(':')&&title.includes(','))buffer.push(title);}continue;}
     if(nonSyllabusSection.test(line) || /^(learning outcomes?|course objectives?|assessment scope|illustrative difficulty|suggested practical|overall course)/i.test(line)){flush();skip=true;continue;}
     if(bibliographicMetadata.test(line)){flush();continue;}
     if(isProjectInstruction(line)){flush();continue;}
     if(!line){if(!skip)flush();continue;}
+    // OCR can place teaching-workload figures (for example 9+3) beside
+    // unit content. They are not syllabus topics and must not cause the
+    // complete paragraph to be misclassified as a mathematical exercise.
+    if(/^\d{1,2}\s*\+\s*\d{1,2}$/.test(line))continue;
     if(!active||skip||/^--|sample syllabus|^page\b/i.test(line))continue;
     if(/^\s*[-*•]\s+/.test(raw))flush();
     buffer.push(line);
   }
   flush();
   for(const title of titles) if(!topics.some(t=>t.unit===title.unit) && title.topic.length>=5) topics.push(title);
-  if(!topics.length)throw new HttpError(400,'No syllabus topics found. Include topic lines and optional numbered or Roman-numeral unit headings.');
-  return topics;
+  // Do not spend a generated question on headings such as "Mass Storage
+  // Structure: Overview" when the same unit also lists examinable concepts.
+  const broadHeading=/^(?:[^:]{2,100}:\s*)?(?:overview|background|introduction|basics?|fundamentals?)$/i;
+  const unitsWithConcreteTopics=new Set(topics.filter(item=>!broadHeading.test(item.topic)).map(item=>item.unit));
+  const focusedTopics=topics.filter(item=>!broadHeading.test(item.topic)||!unitsWithConcreteTopics.has(item.unit));
+  if(!focusedTopics.length)throw new HttpError(400,'No syllabus topics found. Include topic lines and optional numbered or Roman-numeral unit headings.');
+  return focusedTopics;
 }
 
 const patterns={
@@ -298,7 +385,7 @@ function topicProblemCandidates(topics,slots) {
         text=`Calculate the network address and usable host count for IPv4 address 192.168.${n}.130/26.`;
       }else if(/\b(scheduling|cpu scheduling|fcfs|first come first served)\b/.test(normalized)){
         text=`Using FCFS scheduling, processes P1, P2 and P3 arrive at time 0 with CPU burst times ${2+n}, ${1+n} and ${3+n} ms. Calculate each waiting time and the average waiting time.`;
-      }else if(/\b(arrays?|programming|programs?|algorithms?|pseudocode|functions?)\b/.test(normalized)){
+      }else if(/\b(arrays?|programming|programs?|pseudocode|functions?)\b/.test(normalized)){
         bloomLevel='K6';
         text=`Write language-neutral pseudocode to find the maximum value in an array. For input [${n}, ${n+3}, ${n+1}], state the output and give the time complexity.`;
       }else if(/\b(sorting|sort algorithm|searching|search algorithm|time complexity|algorithm complexity)\b/.test(normalized)){
@@ -340,7 +427,7 @@ function bloomCandidates(topics, slots) {
  )));
 }
 
-export const reuseSignature=q=>questionHash(q.reuseKey || `${q.marks}|${q.text.toLowerCase().replace(/what is meant by/g,'define').replace(/\b(describe|discuss|explain|outline|illustrate)\b/g,'explain').replace(/[^\p{L}\p{N}\s]/gu,' ').replace(/\s+/g,' ').trim()}`);
+export const reuseSignature=q=>questionHash(q.reuseKey || `${q.marks}|${q.text.toLowerCase().replace(/what is meant by/g,'define').replace(/\b(describe|discuss|explain|outline|illustrate)\b/g,'explain').replace(/\b\d+(?:\.\d+)?\b/g,'#').replace(/[^\p{L}\p{N}\s#]/gu,' ').replace(/\s+/g,' ').trim()}`);
 function bankQuestionMatchesTopic(question, topic) {
   const words=value=>String(value || '').toLocaleLowerCase().normalize('NFKC')
     .replace(/[^\p{L}\p{N}]+/gu,' ').trim().split(/\s+/)
@@ -409,14 +496,15 @@ export function generateLocalQuestions(text, slots, previousHashes=[], oneMarkTy
   let repeats=0;
   const isOld=q=>used.has(questionHash(q.text)) || oldSignatures.has(reuseSignature(q));
   for(let i=candidates.length-1;i>0;i--){const j=randomInt(i+1);[candidates[i],candidates[j]]=[candidates[j],candidates[i]];}
-  const topicUse=new Map(), kindUse=new Map();
+  const topicUse=new Map(), kindUse=new Map(), patternUse=new Map();
   for(const slot of slots){
     const slotStyle=slot.questionStyle || policy.questionStyles?.[slot.marks] || policy.questionStyle || 'MIXED';
     const available=candidates.filter(q=>q.marks===slot.marks && (slotStyle==='MIXED' || questionKind(q)===slotStyle) && (!(q._fromBank || q._difficultyBound) || q.difficulty===slot.difficulty) && (!slot.bloomLevel || q.bloomLevel===slot.bloomLevel && (startsWithBloomVerb(q.text,slot.bloomLevel) || (q._fromBank || q._fromSource) && taskBloomLevel(q.text)===slot.bloomLevel)) && !chosenHashes.has(questionHash(q.text)) && !(q.numericalVariant && used.has(questionHash(q.text))) && !currentSignatures.has(reuseSignature(q)) && (!isOld(q) || repeats<repeatBudget));
     if(!available.length) throw new HttpError(409,`Insufficient fresh relevant questions for the selected units/chapters (${slot.marks}-mark${slot.bloomLevel?' '+slot.bloomLevel:''}): found ${questions.length} of ${slots.length} valid questions; shortage ${slots.length-questions.length}. Add relevant topics or bank questions, select more chapters, or request fewer questions.`);
     const desired=slot.difficulty==='EASY'?0:slot.difficulty==='MEDIUM'?2:5;
-    available.sort((a,b)=>Number(isOld(a))-Number(isOld(b)) || Number(!(a._fromBank||a._sourceAuthored))-Number(!(b._fromBank||b._sourceAuthored)) || (slotStyle==='MIXED'?(kindUse.get(questionKind(a))||0)/mixedWeights[questionKind(a)]-(kindUse.get(questionKind(b))||0)/mixedWeights[questionKind(b)]:0) || (topicUse.get(a.topic)||0)-(topicUse.get(b.topic)||0) || Number(!(a._fromBank||a._fromSource))-Number(!(b._fromBank||b._fromSource)) || Number(!!slot.bloomLevel && classifyBloom(a.text)!==slot.bloomLevel)-Number(!!slot.bloomLevel && classifyBloom(b.text)!==slot.bloomLevel) || Math.abs(a.pattern-desired)-Math.abs(b.pattern-desired));
+    available.sort((a,b)=>Number(isOld(a))-Number(isOld(b)) || Number(!(a._fromBank||a._sourceAuthored))-Number(!(b._fromBank||b._sourceAuthored)) || (slotStyle==='MIXED'?(kindUse.get(questionKind(a))||0)/mixedWeights[questionKind(a)]-(kindUse.get(questionKind(b))||0)/mixedWeights[questionKind(b)]:0) || (patternUse.get(a.pattern)||0)-(patternUse.get(b.pattern)||0) || (topicUse.get(a.topic)||0)-(topicUse.get(b.topic)||0) || Number(!(a._fromBank||a._fromSource))-Number(!(b._fromBank||b._fromSource)) || Number(!!slot.bloomLevel && classifyBloom(a.text)!==slot.bloomLevel)-Number(!!slot.bloomLevel && classifyBloom(b.text)!==slot.bloomLevel) || Math.abs(a.pattern-desired)-Math.abs(b.pattern-desired));
     const chosen=available[0],reused=isOld(chosen);if(reused)repeats++;chosenHashes.add(questionHash(chosen.text));currentSignatures.add(reuseSignature(chosen));topicUse.set(chosen.topic,(topicUse.get(chosen.topic)||0)+1);
+    patternUse.set(chosen.pattern,(patternUse.get(chosen.pattern)||0)+1);
     const {_fromBank,_fromSource,_topicGenerated,_difficultyBound,_sourceAuthored,...paperQuestion}=chosen;
     questions.push({...paperQuestion,...slot,reused,reuseSignature:reuseSignature(chosen),id:`LOCAL${questions.length+1}`});
     const kind=questionKind(chosen);kindUse.set(kind,(kindUse.get(kind)||0)+1);

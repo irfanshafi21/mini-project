@@ -2502,3 +2502,34 @@ button, a, input, select, textarea { touch-action: manipulation; }
   }
   .skip-link { border: 1px solid ButtonText; }
 }
+
+.question-content .question-subpart {
+  padding-left: 1.7em;
+  text-indent: -1.7em;
+  margin-top: .45em;
+}
+
+.question-subpart-row { display: grid; grid-template-columns: 2.2em minmax(0, 1fr); gap: .4em; margin-top: .55em; align-items: start; }
+.question-subpart-row > span { font-variant-numeric: tabular-nums; }
+.question-subpart-row > p { margin: 0; }
+
+.brand .brand-wordmark {
+  display: inline-block;
+  color: #173f62;
+  font-family: "Noto Sans Local", "Segoe UI", Arial, sans-serif;
+  font-weight: 750;
+  letter-spacing: -.045em;
+  white-space: nowrap;
+}
+.brand-wordmark em {
+  color: #087e89;
+  font-style: normal;
+  animation: pilot-glow 3.2s ease-in-out infinite;
+}
+@keyframes pilot-glow {
+  0%, 100% { color: #087e89; text-shadow: 0 0 0 transparent; }
+  50% { color: #1597ab; text-shadow: 0 0 9px #42c8d455; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .brand-wordmark em { animation: none; }
+}

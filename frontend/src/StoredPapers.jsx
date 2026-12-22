@@ -3,7 +3,7 @@ import ReviewLearning from './ReviewLearning'
 import { useEffect, useState } from 'react'
 import PaperEditor from './PaperEditor'
 import PdfDownload from './PdfDownload'
-import { plainText, formatQuestion, bloomLabel } from './paperText'
+import { plainText, formatQuestion, bloomLabel, paperSubject, sectionQuestions } from './paperText'
 import QuestionContent from './QuestionContent'
 
 const pretty = text => String(text || '').replaceAll('_', ' ')
@@ -14,7 +14,7 @@ export function StoredPaperPreview({ result, apiUrl, onSaved, onDeleted, display
   const maxLevelCount = Math.max(1, ...levels.map(item => item.count))
   function download() {
     let number = 0
-    const text = [paper.title, pretty(paper.subject), `Total: ${paper.totalMarks} marks`, ...sections.flatMap((m,i) => [`\nSECTION ${String.fromCharCode(65+i)} - ${m} MARKS`, ...paper.questions.filter(q=>q.marks===m).map(q=>`${++number}. ${formatQuestion(q)}`)])].join('\n')
+    const text = [paper.title, pretty(paper.subject), `Total: ${paper.totalMarks} marks`, ...sections.flatMap((m,i) => [`\nSECTION ${String.fromCharCode(65+i)} - ${m} MARKS`, ...sectionQuestions(paper.questions,m).map(q=>`${++number}. ${formatQuestion(q)}`)])].join('\n')
     const url = URL.createObjectURL(new Blob([text], {type:'text/plain;charset=utf-8'})), a=document.createElement('a')
     a.href=url; a.download=`question-paper-${result.id}.txt`; a.click(); URL.revokeObjectURL(url)
   }
@@ -22,7 +22,7 @@ export function StoredPaperPreview({ result, apiUrl, onSaved, onDeleted, display
     <div className="section-heading"><div><span className="eyebrow">STORED PAPER {displayNumber ?? result.id}</span><h2>{plainText(paper.title)}</h2><p className="muted small">Saved {new Date(result.createdAt).toLocaleString()}</p></div><div className="preview-actions"><PaperEditor apiUrl={apiUrl} result={result} onSaved={onSaved} /><button className="text-button danger-text" onClick={onDeleted}>Delete paper</button><PdfDownload paper={paper} /><button className="secondary" onClick={()=>window.print()}>Print</button><button className="primary" onClick={download}>Download TXT</button></div></div>
     <ReviewLearning key={JSON.stringify(result.paper)} result={result} apiUrl={apiUrl} />
     <section className="stored-paper-overview" aria-label="Paper overview"><div className="stored-paper-overview-heading"><span className="eyebrow">PAPER SNAPSHOT</span><strong>At a glance</strong><span className="stored-paper-subject">{pretty(paper.subject)}</span></div><div className="stored-paper-stats"><div><strong>{paper.questions.length}</strong><span>Questions</span></div><div><strong>{paper.totalMarks}</strong><span>Total marks</span></div><div><strong>{sections.length}</strong><span>Mark sections</span></div></div><div className="stored-paper-levels"><span className="stored-paper-level-title">Bloom level coverage</span><div className="stored-paper-level-grid">{levels.map(({ level, count })=><div className={`stored-level level-${level.toLowerCase()}`} key={level}><span><b>{level}</b><span>{count}</span></span><i><i style={{width:`${count ? Math.max(8, count / maxLevelCount * 100) : 0}%`}} /></i></div>)}</div></div></section>
-    <div className="paper-sheet"><div className="paper-header"><h2>{pretty(paper.subject)}</h2><span>{paper.questions.length} questions | {paper.totalMarks} marks</span></div>{sections.map((m,i)=>{const start=1+paper.questions.filter(q=>q.marks<m).length;return <section className="paper-section" key={m}><div className="paper-section-heading"><h3>Section {String.fromCharCode(65+i)} - {m} {m===1?'mark':'marks'}</h3><span>{paper.questions.filter(q=>q.marks===m).length} questions</span></div><ol className="paper-questions" start={start}>{paper.questions.filter(q=>q.marks===m).map((q,j)=><li key={j}><span className="paper-question-number">{start+j}.</span><div><QuestionContent question={q} includeBloom={false} /></div><span className="paper-question-meta"><span className="paper-unit" aria-label={`Course outcome ${q.unit}`}>CO{q.unit}</span><strong className="paper-bloom" aria-label={`Bloom level ${bloomLabel(q)}`}>{bloomLabel(q)}</strong></span></li>)}</ol></section>})}<div className="paper-end">END OF QUESTION PAPER</div></div>
+    <div className="paper-sheet"><div className="paper-header"><h2>{paperSubject(paper)}</h2><span>{paper.questions.length} questions | {paper.totalMarks} marks</span></div>{sections.map((m,i)=>{const start=1+paper.questions.filter(q=>q.marks<m).length;return <section className="paper-section" key={m}><div className="paper-section-heading"><h3>Section {String.fromCharCode(65+i)} - {m} {m===1?'mark':'marks'}</h3><span>{sectionQuestions(paper.questions,m).length} questions</span></div><ol className="paper-questions" start={start}>{sectionQuestions(paper.questions,m).map((q,j)=><li key={j}><span className="paper-question-number">{start+j}.</span><div><QuestionContent question={q} includeBloom={false} /></div><span className="paper-question-meta"><span className="paper-unit" aria-label={`Course outcome ${q.unit}`}>CO{q.unit}</span><strong className="paper-bloom" aria-label={`Bloom level ${bloomLabel(q)}`}>{bloomLabel(q)}</strong></span></li>)}</ol></section>})}<div className="paper-end">END OF QUESTION PAPER</div></div>
   </section>
 }
 export default function StoredPapers({ apiUrl, subjects }) {

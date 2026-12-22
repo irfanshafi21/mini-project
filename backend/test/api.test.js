@@ -3,11 +3,34 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import 'dotenv/config';
+import pg from 'pg';
 process.env.MODEL_RUNTIME_DIR=fs.mkdtempSync(path.join(os.tmpdir(),'paper-model-test-'));
 import { after, before, test } from 'node:test';
+import { MAX_SYLLABUS_UNITS } from '../src/unitNumbers.js';
 
-process.env.DATABASE_URL =
-  process.env.TEST_DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/questionbank_test';
+if (process.env.TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+else if (process.env.DATABASE_URL) {
+  const testDatabaseUrl = new URL(process.env.DATABASE_URL);
+  testDatabaseUrl.pathname = '/questionbank_test';
+  process.env.DATABASE_URL = testDatabaseUrl.toString();
+} else process.env.DATABASE_URL = 'postgresql://postgres:postgres@localhost:5432/questionbank_test';
+
+// The API suite only touches this isolated local test database. Create it on
+// first run so the suite never falls back to the user's application database.
+{
+  const testUrl = new URL(process.env.DATABASE_URL);
+  if (['localhost', '127.0.0.1', '::1'].includes(testUrl.hostname)) {
+    const adminUrl = new URL(testUrl);
+    adminUrl.pathname = '/postgres';
+    const admin = new pg.Client({ connectionString: adminUrl.toString(), connectionTimeoutMillis: 3000 });
+    await admin.connect();
+    try {
+      const exists = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', ['questionbank_test']);
+      if (!exists.rowCount) await admin.query('CREATE DATABASE questionbank_test');
+    } finally { await admin.end(); }
+  }
+}
 
 const { app } = await import('../src/app.js');
 const { pool, query } = await import('../src/db.js');
@@ -45,7 +68,21 @@ test('health check', async () => {
   assert.equal(r.status, 200);
   assert.equal(r.body.status, 'ok');
   assert.equal(r.body.aiProvider, (process.env.AI_PROVIDER || 'gemini').toLowerCase());
-  assert.equal(r.body.model, r.body.aiProvider === 'gemini' ? process.env.GEMINI_MODEL || 'gemini-3.8-flash' : r.body.aiProvider === 'groq' ? process.env.GROQ_MODEL || null : 'college-local-classifier-grammar-v2');
+  assert.equal(r.body.model, r.body.aiProvider === 'gemini' ? process.env.GEMINI_MODEL || 'gemini-3.8-flash' : r.body.aiProvider === 'groq' ? process.env.GROQ_MODEL || null : r.body.aiProvider === 'cerebras' ? process.env.CEREBRAS_MODEL || 'qwen-3.8-27b' : 'college-local-classifier-grammar-v2');
+});
+
+test('health reports Cerebras as the configured provider and model', async () => {
+  const previousProvider=process.env.AI_PROVIDER,previousModel=process.env.CEREBRAS_MODEL;
+  process.env.AI_PROVIDER='cerebras';process.env.CEREBRAS_MODEL='qwen-3.8-27b';
+  try{
+    const r=await call('GET','/api/health');
+    assert.equal(r.status,200);
+    assert.equal(r.body.aiProvider,'cerebras');
+    assert.equal(r.body.model,'qwen-3.8-27b');
+  }finally{
+    if(previousProvider===undefined)delete process.env.AI_PROVIDER;else process.env.AI_PROVIDER=previousProvider;
+    if(previousModel===undefined)delete process.env.CEREBRAS_MODEL;else process.env.CEREBRAS_MODEL=previousModel;
+  }
 });
 
 test('adding questions assigns numbers automatically (Q101, Q102, ...) and normalizes names', async () => {
@@ -71,8 +108,8 @@ test('adding questions assigns numbers automatically (Q101, Q102, ...) and norma
   assert.equal(last.body.subtopic, 'BUBBLE_SORT');
 });
 
-test('validation: unit must be 1-5, difficulty must be valid', async () => {
-  const badUnit = await call('POST', '/api/questions', q(7, 'Java', 'Stack', 'EASY', 2, 'x'));
+test('validation: unit must be within the supported range, difficulty must be valid', async () => {
+  const badUnit = await call('POST', '/api/questions', q(0, 'Java', 'Stack', 'EASY', 2, 'x'));
   assert.equal(badUnit.status, 400);
   assert.equal(badUnit.body.details[0].field, 'unit');
 
@@ -143,7 +180,7 @@ test('paper generation reports when the bank is too small, and validates the spl
   const bad = await call('POST', '/api/papers/generate', { subject: 'GENERAL', totalMarks: 20, split: { easy: 50, medium: 50, hard: 50 } });
   assert.equal(bad.status, 400);
 
-  assert.equal((await call('POST', '/api/papers/generate', { subject: 'GENERAL', unit: 5, totalMarks: 10 })).status, 404);
+  assert.equal((await call('POST', '/api/papers/generate', { subject: 'GENERAL', unit: 5, totalMarks: 10 })).status, 409);
 });
 
 test('automatic selection by topic, marks and difficulty reports any shortfall', async () => {
@@ -218,7 +255,7 @@ test('subject overview excludes deleted questions and tracks only successful com
     assert.equal((await call('GET',`/api/questions?subject=${subject}&unit=2`)).body.total,0);
     const save = {subject, unit:2, questions:generated.body.paper.questions};
     assert.equal((await call('POST','/api/papers/save-syllabus',{...save,subject:'UNKNOWN'})).status,400);
-    assert.equal((await call('POST','/api/papers/save-syllabus',{...save,unit:8})).status,400);
+    assert.equal((await call('POST','/api/papers/save-syllabus',{...save,unit:MAX_SYLLABUS_UNITS + 1})).status,400);
     const added = await call('POST','/api/papers/save-syllabus',save);
     assert.equal(added.status,200); assert.equal(added.body.savedToBank,1);
     const repeat = await call('POST','/api/papers/save-syllabus',save);

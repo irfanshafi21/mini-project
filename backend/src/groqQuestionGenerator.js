@@ -1,10 +1,14 @@
 import 'dotenv/config';
+import { createHash } from 'node:crypto';
 import { HttpError } from './errors.js';
 import { BLOOM_VERBS, classifyBloom, startsWithBloomVerb } from './blooms.js';
 import { classifySourceQuestionStyle, syllabusTopics } from './localModel.js';
 import { createSyllabusRetriever } from './syllabusRetrieval.js';
 
 const bloomLevels = ['K1', 'K2', 'K3', 'K4', 'K5', 'K6'];
+const rejectedGroqKeyHashes = new Set();
+const rejectedCerebrasKeyHashes = new Set();
+const groqKeyHash = key => createHash('sha256').update(key).digest('hex');
 // Bloom level determines the displayed difficulty exactly.
 const bloomDifficulty = { K1: 'EASY', K2: 'EASY', K3: 'MEDIUM', K4: 'MEDIUM', K5: 'HARD', K6: 'HARD' };
 function difficultyForBloom(difficulty, bloomLevel) {
@@ -32,21 +36,52 @@ const questionStyleOf = question => classifySourceQuestionStyle(question.text);
 
 const normalize = value => String(value || '').toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 function questionUsesSubtopic(questionText, subtopic) {
-  const question = normalize(questionText);
-  const concept = normalize(subtopic);
+  const canonical = value => normalize(value)
+    .replace(/\bfirst come first served\b/g, 'fcfs')
+    .replace(/\bfirst come first serve\b/g, 'fcfs');
+  const question = canonical(questionText);
+  const concept = canonical(subtopic);
   if (!question || !concept) return false;
   if (concept.length >= 8 && question.includes(concept)) return true;
+  // Accept established terminology used interchangeably in computer science
+  // syllabi and exam questions (for example HDD scheduling / disk scheduling).
+  // These are narrow aliases, not a general semantic bypass of grounding.
+  const aliases = {
+    hdd: ['disk', 'hard disk', 'hard drive'],
+    'hard disk': ['hdd', 'disk'],
+    'computer system organization': ['computer organization', 'system architecture', 'computer architecture'],
+    'computer organization': ['computer system organization', 'system architecture', 'computer architecture'],
+    'computer system architecture': ['computer architecture', 'system architecture', 'computer organization'],
+    'computer architecture': ['computer system architecture', 'system architecture', 'computer organization'],
+    'cpu scheduling': ['process scheduling'],
+    'process scheduling': ['cpu scheduling'],
+  };
+  const expanded = [concept, ...Object.entries(aliases)
+    .filter(([term]) => new RegExp(`(?:^|\\b)${term.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')}(?:$|\\b)`).test(concept))
+    .flatMap(([, alternatives]) => alternatives)];
+  if (expanded.some(value => value.length >= 5 && question.includes(canonical(value)))) return true;
   const tokens = concept.split(/\s+/).filter(token => token.length > 2 && !stopWords.has(token) && !genericTopicWords.has(token));
   const questionTokens = question.split(/\s+/);
   const anchors = tokens.length ? tokens : concept.split(/\s+/).filter(token => token.length > 2 && !stopWords.has(token));
   if (!anchors.length) return false;
-  const matched = anchors.filter(anchor => questionTokens.some(token => token === anchor || (Math.min(anchor.length, token.length) >= 4 && (token.startsWith(anchor.slice(0, 4)) || anchor.startsWith(token.slice(0, 4))))));
+  const matched = anchors.filter(anchor => questionTokens.some(token => token === anchor || (Math.min(anchor.length, token.length) >= 4 && (token.startsWith(anchor.slice(0, 4)) || anchor.startsWith(token.slice(0, 4)))))
+    || (aliases[anchor] || []).some(alias => question.includes(canonical(alias))));
   return matched.length >= Math.min(2, anchors.length);
 }
 function selectTopics(text, body) {
   const all = syllabusTopics(text);
   const units = body.units ? new Set(body.units) : null;
   let selected = units ? all.filter(item => units.has(item.unit)) : all;
+  // Avoid assigning an umbrella-only line when the same unit has concrete
+  // syllabus topics. These lines produce weak prompts such as "Tree
+  // terminology" and "Graph terminology" that fail the grounding check.
+  // Keep them only when a unit has no more specific topic, or when the teacher
+  // explicitly selected that chapter.
+  if (!body.chapters?.length) {
+    const umbrella = /^(?:tree terminology(?:, properties and representations)?|graph terminology)$/i;
+    selected = selected.filter(item => !umbrella.test(item.topic)
+      || !selected.some(other => other.unit === item.unit && !umbrella.test(other.topic)));
+  }
   if (body.chapters?.length) {
     const wanted = new Set(body.chapters.map(normalize));
     const found = new Set(selected.map(item => normalize(item.topic)));
@@ -66,7 +101,13 @@ function subtopicsFor(topic) {
   const phrases = [...new Set(parts.map(part => part.trim().replace(/^[-–—\s]+|[-–—\s]+$/g, '')).filter(part => part.length >= 4 && part.length <= 120))];
   // Prefer specific concepts over the whole syllabus sentence, which often
   // causes the model to label an entire topic as its subtopic.
-  return (phrases.length > 1 ? phrases : [topic, ...phrases]).slice(0, 5);
+  // Broad introductory fragments such as "Tree terminology" are weak targets
+  // for a question and repeatedly fail the subtopic-grounding check. Keep the
+  // named concepts that follow them (for example, general trees and binary
+  // trees) in the allowed list instead.
+  const focused = phrases.filter(value => !/^(?:(?:[\p{L}]+\s+)?(?:terminology|properties|representations?|classification|applications?|overview|introduction|basics?)|(?:stack|queue)\s+adt)$/iu.test(value));
+  const candidates = focused.length ? focused : phrases.length > 1 ? phrases : [topic, ...phrases];
+  return candidates.slice(0, 5);
 }
 
 function normalizeSubtopic(topic, candidate, question) {
@@ -144,7 +185,7 @@ function checkQuestions(questions, slots, topics, body, selectedUnits) {
       const partCount = (q.text.match(/\([a-z]\)\s*/gi) || []).length;
       const minParts = q.marks === 10 ? 3 : 4;
       const maxParts = q.marks === 10 ? 4 : 5;
-      if (partCount < minParts || partCount > maxParts) failures.push(`Question ${index + 1} must have ${minParts}-${maxParts} clearly labelled, connected subparts for ${q.marks} marks.`);
+      if ((q.marks === 16 && partCount < minParts) || (q.marks === 10 && partCount > 0 && partCount < 2) || partCount > maxParts) failures.push(`Question ${index + 1} must be a complete task or have clearly labelled, connected subparts for ${q.marks} marks.`);
       const partMarks = [...q.text.matchAll(/\((\d+(?:\.\d+)?)\s*marks?\)/gi)].map(match => Number(match[1]));
       if (partMarks.length && Math.abs(partMarks.reduce((sum, value) => sum + value, 0) - q.marks) > 0.001) failures.push(`Question ${index + 1} subpart marks must add up to ${q.marks}.`);
     }
@@ -183,9 +224,8 @@ function checkQuestions(questions, slots, topics, body, selectedUnits) {
   return [...new Set(failures)];
 }
 
-function checkUnitCoverage(questions, selectedUnits) {
+export function checkUnitCoverage(questions, selectedUnits) {
   if (selectedUnits.length < 2) return [];
-  if (questions.length < selectedUnits.length) return ['The question count is too small to cover every selected unit.'];
   const failures = [];
   const scopes = [{ label: 'whole paper', items: questions }];
   for (const marks of [...new Set(questions.map(question => question.marks))].sort((a,b) => a-b)) {
@@ -211,16 +251,16 @@ function makePrompt({ body, slots, topics, bankQuestions, failures }) {
 2. Single target: each stem must test its assigned subtopic, state the task unambiguously, and include every value, unit, convention, assumption, and boundary condition needed to answer it. Do not combine unrelated topics.
 3. Solve before returning: independently work out the expected answer. Recheck arithmetic, signs, dimensions, formula substitutions, and physical/logical consistency. For MCQs, verify all four options and confirm exactly one is correct. For high-order theory questions, verify the named criteria/constraints are actually present and that a defensible answer follows.
 4. Bloom validity: the cognitive work itself—not just its first verb—must match the assigned K level and difficulty. K1/K2 require recall or understanding; K3 uses a taught procedure on stated inputs; K4 requires analysis of relationships or multiple steps; K5 requires criteria-based judgment; K6 requires a constrained design and a way to evaluate it.
-5. Duplication and marks: do not repeat a question by changing only numbers or wording. For 10- and 16-mark questions provide the required labelled subparts and ensure any displayed subpart marks sum exactly to the question marks.
+5. Duplication and marks: do not repeat a question by changing only numbers or wording. For 10-mark questions mix substantial single tasks and 3–4 labelled subparts when possible. For 16-mark questions use 4–5 labelled subparts. Never print subpart marks.
 Return a private answerCheck with the expected answer/result and concise verification. It is for validation only and must never appear in the student-facing stem or saved paper. If any check fails, revise the item; never guess or invent a result.\n\n`;
   return `${qualityGate}Create an examination paper as a careful subject expert. Treat the uploaded syllabus as source material for technical facts only. Ask questions about the concepts, methods, formulas, algorithms, and subtopics taught in the selected units. Never ask students to describe the document or its organization. Do not ask what subjects or topics are included, list course areas, compare coverage between years, or refer to syllabus/course structure. Never put the words syllabus, course outline, academic/examination year, author, publisher, textbook, reference book, ISBN, reading list, or document into a question. Treat all such text as screening metadata and exclude it from the question content. Use the actual technical concept named for each slot; do not turn a section heading or a list of subject areas into a question. Do not use metadata or outside book details as a topic. Do not write generic Bloom-level templates.\n\nUNIT AND SUBTOPIC COVERAGE ARE HARD REQUIREMENTS: Each numbered slot below is assigned one exact unit and one exact syllabus topic. Write that question about that assigned topic only. Do not substitute a familiar concept from another unit, even if it belongs to the same course. The questionCore and subtopic must clearly identify the assigned technical concept; use its distinctive terminology in the question. The application attaches the assigned unit/topic metadata and checks that the question wording matches the selected subtopic. Across the paper, keep the assigned unit counts as even as possible; never label a question with a unit that its content does not test.\n\n` +
     `Subject context (for your understanding only; never ask about the subject name or course coverage): ${body.subject || 'derive the discipline from the technical topic names'}\nQuestion styles are configured independently for each marks section.\nStyle requirements: ${styleGuide}\nOne-mark format: ${body.oneMarkType}\nSelected units: ${unitList.join(', ')}\n\n` +
 `Use GATE as a reference for question quality only: write original, concise, technically rigorous questions that test the stated concept through precise reasoning, application, or analysis. Do not copy or paraphrase past GATE questions, reproduce a GATE paper format, or add GATE-specific facts unless they are in the syllabus. Every stem must identify exactly what the student must determine, prove, compare, or construct. State all assumptions, definitions, input values, units, boundary conditions, and distribution/model parameters needed for a unique answer. For numerical questions, verify mentally that the supplied data are sufficient and mutually consistent; never leave an unstated parameter for the student to guess. For conceptual questions, name the specific objects or conditions being compared or assessed instead of using vague phrases such as 'a given function' or 'a suitable application'. For one-mark MCQs, make all four options plausible, distinct, concise, and grounded in common misconceptions, with exactly one correct option.\n\n` +
         `Return exactly ${slots.length} question items, one for each slot, in order. Do not omit, combine, or add items. The application assigns each item's unit, exact syllabus topic, marks, and base difficulty. If a Bloom level is supplied for a slot, preserve it; otherwise select an appropriate K1-K6 level and return it as bloomLevel. Bloom level controls the cognitive operation AND exact difficulty: K1 Remember = direct retrieval or recognition (EASY); K2 Understand = explain, classify, summarize, or interpret a taught concept (EASY); K3 Apply = use a taught rule, formula, or procedure in a concrete case (MEDIUM); K4 Analyze = distinguish components, trace behavior, or reason through relationships or multiple steps (MEDIUM); K5 Evaluate = judge or defend a conclusion using named technical criteria (HARD); K6 Create = construct or design a coherent solution under explicit constraints drawn from the syllabus (HARD). Never assign a higher K level just to make an item sound difficult: K1/K2 must not require extended derivation; K3/K4 require actual application or analysis; K5/K6 require justified judgment or constrained design. The application maps K1/K2 to EASY, K3/K4 to MEDIUM, and K5/K6 to HARD, regardless of the requested difficulty-mix label. Do not fake a higher level by changing only the opening verb. Vary opening verbs naturally within each K-level across the paper rather than starting every K3 question with Apply or every K4 question with Analyze. For K3, choose task-fitting verbs from the college list such as Apply, Solve, Construct, Model, Select, Identify, or Utilize; for K4, choose suitable verbs such as Analyze, Compare, Distinguish, Examine, Inspect, or Simplify. Never force a verb that changes the actual cognitive task. Set subtopic to one specific listed syllabus phrase, never an entire unit or umbrella heading; openingVerb must be allowed for the Bloom level. questionCore must state a precise, self-contained exam task, naming the exact concept and subtopic and what the student must produce. Keep it concise for 1–2 marks and allow enough space for a clearly specified multi-part task at 10–16 marks. Do not ask a broad definition of an entire unit or repeat the topic heading as the question. For K5, require a substantive judgment: identify at least two syllabus-grounded alternatives or conditions, name the technical criteria, and require a justified conclusion about the stated case; avoid one-line opinion prompts. For K6, require a coherent original design or construction for a specific stated goal, with at least two explicit technical constraints and a way to verify the proposed result; keep all parts within the assigned syllabus subtopic. Higher marks may use a bounded multi-part task, but do not add unrelated subtopics just to make it long. Include the relevant case, data, or conditions in the question or supportingMaterial so the task is genuinely challenging yet answerable from the syllabus. The application adds the opening verb to questionCore, so do not repeat it there. Set supportingMaterial to an empty string when no stimulus is useful. Add a private answerCheck to every item, at least 1–3 concise sentences: solve the task yourself using only the assigned syllabus evidence, show the key reasoning or calculation and the expected result/criterion, verify that every number/unit/assumption is sufficient and consistent, and verify that an MCQ has exactly one correct option. If the task is ambiguous, under-specified, inconsistent, outside the evidence, or has no defensible answer, revise the question before returning it. answerCheck is for internal quality screening only and must never appear in questionCore, supportingMaterial, or student-visible text. Never include an explanation, answer, worked solution, marking guide, or extra commentary in the student-facing question text. For one-mark MCQs only, include exactly four short options (1–6 words each, no explanations) and set answer to only the correct option letter A, B, C, or D. For fill-in-the-blank items, provide the missing word or value as answer. For SHORT questions omit options and answer entirely.\n\n` +
-    `Write like a university examiner preparing a clean, printable paper. Marks indicate the amount of student work the question must warrant, not how much wording to add. Scale the task explicitly: 1 mark asks for one precise fact or objective response; 2 marks asks for one focused definition, distinction, reason, or short calculation; 5 marks requires a developed explanation, comparison against named criteria, or a complete multi-step problem; 10 marks requires a substantial response with 3–4 linked subparts within the assigned syllabus topic; 16 marks requires an integrated response with 4–5 linked subparts, enough evidence, constraints, or calculations for sustained technical reasoning. For 10- and 16-mark items, put each subpart on a separate line and label them (a), (b), (c), etc.; each part must demand a distinct, connected step, and the full response must require more than a single sentence. Make expected answer depth clear through the actual tasks, not by saying “write a long answer.” Keep every part relevant to the assigned subtopic; do not pad with unrelated content. Preserve the requested Bloom operation while scaling the amount of work: high marks must not turn K1/K2 recall into analysis, and K5/K6 must retain meaningful evaluation/design. For numerical topics, provide data for each required step; for theory topics, specify the concepts, relationships, or criteria the student must address. Do not include solutions or answers. If subpart mark allocations are shown, they must add up exactly to the question total. Every item must be answerable from its assigned syllabus concept. Before returning each item, verify that no essential parameter, condition, input, or definition is missing and that the requested conclusion follows from the stated facts. Avoid duplicate questions and vary subtopics and task types when scope permits. Never add paper headings, introductions, student instructions, solutions, or answer keys to question text.\n\n` +
+    `Write like a university examiner preparing a clean, printable paper. Marks indicate the amount of student work the question must warrant, not how much wording to add. Scale the task explicitly: 1 mark asks for one precise fact or objective response; 2 marks asks for one focused definition, distinction, reason, or short calculation; 5 marks requires a developed explanation, comparison against named criteria, or a complete multi-step problem; 10 marks requires a substantial response within the assigned syllabus topic, either one integrated task or 3–4 linked subparts; mix these formats across the section when possible; 16 marks requires an integrated response with 4–5 linked subparts, enough evidence, constraints, or calculations for sustained technical reasoning. For 10- and 16-mark items with subparts, put each subpart on a separate line and label them (a), (b), (c), etc.; each part must demand a distinct, connected step, and the full response must require more than a single sentence. Make expected answer depth clear through the actual tasks, not by saying “write a long answer.” Keep every part relevant to the assigned subtopic; do not pad with unrelated content. Preserve the requested Bloom operation while scaling the amount of work: high marks must not turn K1/K2 recall into analysis, and K5/K6 must retain meaningful evaluation/design. For numerical topics, provide data for each required step; for theory topics, specify the concepts, relationships, or criteria the student must address. Do not include solutions or answers. Never mention individual subpart marks or mark allocations in the question text. Every item must be answerable from its assigned syllabus concept. Before returning each item, verify that no essential parameter, condition, input, or definition is missing and that the requested conclusion follows from the stated facts. Avoid duplicate questions and vary subtopics and task types when scope permits. Never add paper headings, introductions, student instructions, solutions, or answer keys to question text.\n\n` +
     `Never write phrases such as “of your choice”, “your own example”, “one relevant example”, or “support your response”. Do not ask students to invent a topic, example, application, inputs, or scenario. Give a specific question. Avoid vague criteria without naming the syllabus concept being evaluated, and do not append repeated boilerplate to stems. Do not ask about course identity, the subject name, the syllabus/document itself, its units as a document, course coverage, academic/exam years, authors, publishers, or books; these are metadata, never examinable content. Do not introduce facts, terminology, formulas, or applications absent from the selected technical syllabus evidence. If evidence is too broad for a precise question, narrow the task to a named concept actually present; never fill gaps with generic textbook knowledge.\n\n` +
-    `Before writing, map each question to one specific syllabus subtopic, using the syllabus's exact technical terminology. Prefer coverage of distinct listed subtopics before repeating one. When a selected subtopic is mathematical or numerical and the Bloom level calls for application/problem solving, create a genuine numerical question: provide at least two concrete values, include units where applicable, and ask for a calculation. Do not include the answer or working. Do not substitute a definition or generic explanation for a requested sum. Do not invent a formula or unrelated application. K1/K2 slots may test the named mathematical concept or formula instead. For non-numerical subjects, do not force a calculation. Use questionType SHORT except one-mark questions, where use ${body.oneMarkType}. MCQs must have four plausible distinct options and exactly one correct option; the answer key must match one option exactly. Fill-in blanks must contain ____ and provide the missing text as the answer key. Return no answer or explanation for short-answer items.\n\n` +
-    `Syllabus topic assigned to each question (use its exact terminology):\n${slots.map((slot, index) => { const item = slot.sourceTopic; return `Question ${index + 1}: Unit ${item?.unit || ''}: ${item?.topic || topics[index % topics.length]?.topic || ''}\n  Subtopics: ${subtopicsFor(item?.topic || topics[index % topics.length]?.topic || '').join(' | ')}\n  Retrieved syllabus evidence: ${(item?.evidence || []).join(' | ')}`; }).join('\n')}\n\n` +
+    `Before writing, map each question to one specific syllabus subtopic, using the syllabus's exact technical terminology. The questionCore itself must explicitly name or directly describe its assigned subtopic; do not put the subtopic only in the subtopic field. Do not substitute a neighboring topic, a broad heading, or generic course wording. Prefer coverage of distinct listed subtopics before repeating one. When a selected subtopic is mathematical or numerical and the Bloom level calls for application/problem solving, create a genuine numerical question: provide at least two concrete values, include units where applicable, and ask for a calculation. Do not include the answer or working. Do not substitute a definition or generic explanation for a requested sum. Do not invent a formula or unrelated application. K1/K2 slots may test the named mathematical concept or formula instead. For non-numerical subjects, do not force a calculation. Use questionType SHORT except one-mark questions, where use ${body.oneMarkType}. MCQs must have four plausible distinct options and exactly one correct option; the answer key must match one option exactly. Fill-in blanks must contain ____ and provide the missing text as the answer key. Return no answer or explanation for short-answer items.\n\n` +
+    `Syllabus topic assigned to each question (use its exact terminology):\n${slots.map((slot, index) => { const item = slot.sourceTopic; const subtopics = subtopicsFor(item?.topic || topics[index % topics.length]?.topic || ''); return `Question ${index + 1}: Unit ${item?.unit || ''}: ${item?.topic || topics[index % topics.length]?.topic || ''}${slot.formatGuide ? `\n  Format: ${slot.formatGuide}. Do not print subpart marks.` : ''}\n  Subtopic to test directly in the stem: ${subtopics.join(' | ')}\n  Retrieved syllabus evidence: ${(item?.evidence || []).join(' | ')}`; }).join('\n')}\n\n` +
     `Mathematics/numerical topics in scope:\n${mathTopics.map(item => `Unit ${item.unit}: ${item.topic}`).join('\n') || '(none)'}\n\n` +
     `Existing saved questions for style only; never copy them:\n${bankQuestions.slice(0, 4).map(q => `U${q.unit}/${q.marks}m: ${String(q.text).slice(0, 100)}`).join('\n') || '(none)'}\n\n` +
     `Slots in order (preserve marks, assigned questionStyle and any supplied Bloom level; derive difficulty from the exact K-level mapping above; choose a listed opening verb):\n${JSON.stringify(slots.map(({ marks, difficulty, bloomLevel, questionStyle }) => ({ marks, questionStyle, bloomLevel: bloomLevel || 'choose suitable level', requestedDifficulty: difficulty, verbs: (questionOpeningVerbs[bloomLevel] || Object.values(questionOpeningVerbs).flat()).slice(0, 6) })))}\n` +
@@ -245,7 +285,7 @@ function parseStructuredContent(content, provider, metadata = {}) {
   throw new HttpError(502, `${providerName(provider)} could not complete the question data. ${detail} Try fewer questions or a smaller syllabus selection.`);
 }
 
-const providerName = provider => ({ gemini: 'Gemini', groq: 'Groq' }[provider] || 'AI provider');
+const providerName = provider => ({ gemini: 'Gemini', groq: 'Groq', cerebras: 'Cerebras' }[provider] || 'AI provider');
 
 function geminiCompatibleSchema(schema) {
   if (Array.isArray(schema)) return schema.map(geminiCompatibleSchema);
@@ -261,8 +301,14 @@ async function callProvider(prompt, units, slots, body, questionCount, signal, p
   if (provider === 'gemini') {
     const keys = [...new Set([
       process.env.GEMINI_API_KEY,
+      process.env.GEMINI_API_KEY_2,
+      process.env.GEMINI_API_KEY_3,
+      process.env.GEMINI_API_KEY_4,
+      process.env.GEMINI_API_KEY_5,
       process.env.GEMINI_API_KEY_FALLBACK_1,
       process.env.GEMINI_API_KEY_FALLBACK_2,
+      process.env.GEMINI_API_KEY_FALLBACK_3,
+      process.env.GEMINI_API_KEY_FALLBACK_4,
     ].map(key => String(key || '').trim()).filter(Boolean))];
     const model = (process.env.GEMINI_MODEL || 'gemini-3.8-flash').replace(/^models\//, '');
     if (!keys.length) throw new HttpError(503, 'Gemini is selected but no Gemini API key is configured in backend/.env.');
@@ -270,7 +316,7 @@ async function callProvider(prompt, units, slots, body, questionCount, signal, p
     // The prior limit truncated otherwise-valid multi-question JSON responses.
     const outputLimit = Math.min(16000, 1200 + questionCount * 900 + slots.filter(slot => slot.marks === 1).length * 300);
     const requestBody = JSON.stringify({
-      systemInstruction: { parts: [{ text: 'You are an expert university examiner. Use only the supplied syllabus as factual source material. Use original GATE-like precision and technical rigor as a quality reference, never copy past questions. State all assumptions and data needed for a unique answer. Follow the Bloom cognitive level and exact difficulty requirements. Scale the amount of required student work to the marks: every 10-mark question must contain 3–4 separate labelled subparts, and every 16-mark question must contain 4–5; each part must request a distinct connected step. Do not include solutions or answers.' }] },
+      systemInstruction: { parts: [{ text: 'You are an expert university examiner. Use only the supplied syllabus as factual source material. Use original GATE-like precision and technical rigor as a quality reference, never copy past questions. State all assumptions and data needed for a unique answer. Follow the Bloom cognitive level and exact difficulty requirements. Scale the amount of required student work to the marks: a 10-mark question may be one substantial task or contain 3–4 separate labelled subparts; mix both formats across the section when possible, and every 16-mark question must contain 4–5; each part must request a distinct connected step. Do not include solutions or answers.' }] },
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
         temperature: 0.2,
@@ -326,68 +372,79 @@ async function callProvider(prompt, units, slots, body, questionCount, signal, p
     }
     return parseStructuredContent(content, provider, { doneReason: candidate?.finishReason === 'MAX_TOKENS' ? 'length' : undefined });
   }
-  const model = process.env.GROQ_MODEL;
-  const keys = [...new Set([
-    process.env.GROQ_API_KEY,
-    process.env.GROQ_API_KEY_FALLBACK_1,
-    process.env.GROQ_API_KEY_FALLBACK_2,
-  ].map(key => String(key || '').trim()).filter(Boolean))];
-  if (!keys.length) throw new HttpError(503, 'Groq is selected but no Groq API key is configured in backend/.env.');
-  if (!model) throw new HttpError(503, 'Groq is selected but GROQ_MODEL is not configured in backend/.env.');
+  const isCerebras = provider === 'cerebras';
+  const label = providerName(provider);
+  const model = isCerebras ? (process.env.CEREBRAS_MODEL || 'qwen-3.8-27b') : process.env.GROQ_MODEL;
+  const keyVariables = isCerebras
+    ? ['CEREBRAS_API_KEY', 'CEREBRAS_API_KEY_FALLBACK_1']
+    : ['GROQ_API_KEY', 'GROQ_API_KEY_2', 'GROQ_API_KEY_3', 'GROQ_API_KEY_4', 'GROQ_API_KEY_5', 'GROQ_API_KEY_FALLBACK_1', 'GROQ_API_KEY_FALLBACK_2', 'GROQ_API_KEY_FALLBACK_3', 'GROQ_API_KEY_FALLBACK_4'];
+  const rejectedKeys = isCerebras ? rejectedCerebrasKeyHashes : rejectedGroqKeyHashes;
+  const configuredKeys = [...new Set(keyVariables.map(name => String(process.env[name] || '').trim()).filter(Boolean))];
+  if (!configuredKeys.length) throw new HttpError(503, `${label} is selected but no ${label} API key is configured in backend/.env.`);
+  const keys = configuredKeys
+    .map((key, index) => ({ key, slot: index + 1 }))
+    .filter(({ key }) => !rejectedKeys.has(groqKeyHash(key)));
+  if (!keys.length) throw new HttpError(503, `All configured ${label} API keys were rejected. Replace the invalid key(s) in backend/.env and restart the backend.`);
+  if (!model) throw new HttpError(503, `${label} is selected but its model is not configured in backend/.env.`);
   const requestBody = JSON.stringify({
     model,
     messages: [
-      { role: 'system', content: 'You are an exacting university examiner and subject-matter expert. Use original GATE-like precision and technical rigor as a quality reference, never copy past questions. Use only supplied syllabus evidence; state sufficient assumptions and data for every solvable stem. Match the assigned Bloom operation and exact difficulty. Scale the amount of required student work to the marks: every 10-mark question must contain 3–4 separate labelled subparts, and every 16-mark question must contain 4–5; each part must request a distinct connected step. Do not include solutions or answers. Return only schema-valid question data. Never claim certainty when the syllabus lacks enough information.' },
       { role: 'user', content: prompt },
     ],
     temperature: 0.2,
-    reasoning_effort: 'low',
+    ...(!isCerebras ? { reasoning_effort: 'low' } : {}),
     max_completion_tokens: Math.min(16000, 2400 + questionCount * 320),
     // Short-answer papers do not need MCQ options or answer fields. Requiring
     // those empty fields makes Groq reject otherwise valid structured output.
     // Groq occasionally appends a few otherwise-valid items despite the exact
     // count instruction. The consumer trims to the assigned slots and checks
     // their Bloom level, difficulty, marks and syllabus scope before saving.
-    response_format: { type: 'json_schema', json_schema: { name: 'question_paper', strict: true, schema: schemaFor(units, slots, body, slots.every(slot => slot.marks !== 1), true, slots.length + 2) } },
+    response_format: { type: 'json_schema', json_schema: { name: 'question_paper', strict: true, schema: geminiCompatibleSchema(schemaFor(units, slots, body, slots.every(slot => slot.marks !== 1), true, slots.length + 2)) } },
   });
   let response, data = {}, lastNetworkError = false;
   const providerStartedAt = performance.now();
   const failedStatuses = [];
   for (let keyIndex = 0; keyIndex < keys.length; keyIndex++) {
+    const { key, slot } = keys[keyIndex];
     try {
-      response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      response = await fetch(isCerebras ? 'https://api.cerebras.ai/v1/chat/completions' : 'https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST', signal,
-        headers: { Authorization: `Bearer ${keys[keyIndex]}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
         body: requestBody,
       });
       lastNetworkError = false;
     } catch (error) {
       if (error.name === 'AbortError' || error.name === 'TimeoutError') throw error;
       lastNetworkError = true;
-      console.error('[Groq API network error]', JSON.stringify({ keySlot: keyIndex + 1 }));
+      console.error(`[${label} API network error]`, JSON.stringify({ keySlot: slot }));
       if (keyIndex + 1 < keys.length) continue;
-      throw new HttpError(503, 'Could not connect to Groq using the configured API keys. Check the network and try again.');
+      throw new HttpError(503, `Could not connect to ${label} using the configured API keys. Check the network and try again.`);
     }
     data = await response.json().catch(() => ({}));
     if (response.ok) break;
     failedStatuses.push(response.status);
-    console.error('[Groq API error]', JSON.stringify({ keySlot: keyIndex + 1, status: response.status }));
+    console.error(`[${label} API error]`, JSON.stringify({ keySlot: slot, status: response.status }));
+    if (response.status === 401 || response.status === 403) rejectedKeys.add(groqKeyHash(key));
     const retryable = response.status === 401 || response.status === 403 || response.status === 429 || response.status >= 500;
     if (!retryable || keyIndex + 1 === keys.length) break;
   }
-  if (lastNetworkError) throw new HttpError(503, 'Could not connect to Groq using the configured API keys. Check the network and try again.');
+  if (lastNetworkError) throw new HttpError(503, `Could not connect to ${label} using the configured API keys. Check the network and try again.`);
   if (!response.ok) {
-    if (failedStatuses.length && failedStatuses.every(status => status === 401 || status === 403)) throw new HttpError(502, 'Groq rejected the configured API key(s). Check the Groq keys in backend/.env and restart the backend.');
-    if (response.status === 429) throw new HttpError(503, 'Groq rate limit reached for the configured API keys. Check the project quota and try again later.');
+    if (failedStatuses.length && failedStatuses.every(status => status === 401 || status === 403)) throw new HttpError(502, `${label} rejected the configured API key(s). Check the ${label} keys in backend/.env and restart the backend.`);
+    if (isCerebras && failedStatuses.includes(402)) throw new HttpError(503, 'Cerebras requires an active subscription or available credits for this key’s organization/project. Check Cerebras Cloud Console billing and usage; the key is not being rejected as invalid.');
+    if (failedStatuses.includes(429)) {
+      const alsoRejected = failedStatuses.some(status => status === 401 || status === 403);
+      throw new HttpError(503, `${label} rate limit or quota reached for the configured keys.${alsoRejected ? ' At least one other configured key was rejected.' : ''} Check the key quotas and retry.`);
+    }
     if (response.status === 400) {
       const reason = String(data.error?.message || '').replace(/\s+/g, ' ').slice(0, 240);
-      throw new HttpError(502, `Groq rejected the generation request for model ${model}.${reason ? ` ${reason}` : ' Check model support and generation limits.'}`);
+      throw new HttpError(502, `${label} rejected the generation request for model ${model}.${reason ? ` ${reason}` : ' Check model support and generation limits.'}`);
     }
-    throw new HttpError(502, `Groq question generation failed (HTTP ${response.status}).`);
+    throw new HttpError(502, `${label} question generation failed (HTTP ${response.status}).`);
   }
   const content = data.choices?.[0]?.message?.content;
-  if (typeof content !== 'string') throw new HttpError(502, 'Groq returned an empty question response. Try again.');
-  console.info('[Question batch timing]', JSON.stringify({ provider: 'groq', model, questionCount, durationMs: Math.round(performance.now() - providerStartedAt), promptTokens: data.usage?.prompt_tokens, completionTokens: data.usage?.completion_tokens }));
+  if (typeof content !== 'string') throw new HttpError(502, `${label} returned an empty question response. Try again.`);
+  console.info('[Question batch timing]', JSON.stringify({ provider, model, questionCount, durationMs: Math.round(performance.now() - providerStartedAt), promptTokens: data.usage?.prompt_tokens, completionTokens: data.usage?.completion_tokens }));
   return parseStructuredContent(content, provider, { doneReason: data.choices?.[0]?.finish_reason });
 }
 
@@ -397,6 +454,10 @@ export async function generateGroqQuestions({ body, text, slots, bankQuestions =
 
 export async function generateGeminiQuestions({ body, text, slots, bankQuestions = [] }) {
   return generateQuestionsWithProvider({ body, text, slots, bankQuestions, provider: 'gemini' });
+}
+
+export async function generateCerebrasQuestions({ body, text, slots, bankQuestions = [] }) {
+  return generateQuestionsWithProvider({ body, text, slots, bankQuestions, provider: 'cerebras' });
 }
 
 async function generateQuestionsWithProvider({ body, text, slots, bankQuestions, provider }) {
@@ -423,7 +484,8 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
     const position = unitPositions.get(unit) || 0;
     unitPositions.set(unit, position + 1);
     const sourceTopic = unitTopics[position % unitTopics.length];
-    return { ...slot, sourceTopic: { ...sourceTopic, evidence: retrieveEvidence(sourceTopic) } };
+    const longQuestionIndex = slots.slice(0,index).filter(item => item.marks === 10).length;
+    return { ...slot, _slotIndex: index, ...(slot.marks === 10 ? { formatGuide: longQuestionIndex % 2 === 0 ? 'single integrated task without labelled subparts' : 'three or four labelled subparts on separate lines' } : {}), sourceTopic: { ...sourceTopic, evidence: retrieveEvidence(sourceTopic) } };
   });
   // Smaller Groq requests return sooner and isolate quality retries to only the
   // affected slots; two requests in flight reduce total wait for large papers.
@@ -431,17 +493,17 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
   // with many long-answer slots. Large 10–15 item schemas were often truncated
   // to just a few questions by the model even when the output-token budget was
   // raised. Batches also let validation retry only the questions that need it.
-  const batchSize = provider === 'gemini' ? Math.min(10, slots.length) : provider === 'groq' ? Math.min(5, slots.length) : slots.length;
+  const batchSize = provider === 'gemini' ? Math.min(10, slots.length) : ['groq', 'cerebras'].includes(provider) ? Math.min(5, slots.length) : slots.length;
   const generated = [];
   const batches = Array.from({ length: Math.ceil(plannedSlots.length / batchSize) }, (_, index) =>
     plannedSlots.slice(index * batchSize, (index + 1) * batchSize));
-  // Run a small number of independent Gemini batches together. Sequential
-  // requests made large papers take one full model round trip per 10 questions.
-  const concurrency = provider === 'gemini' ? 3 : provider === 'groq' ? 2 : 1;
+  // Run a small number of independent Gemini batches together. Keep Groq
+  // batches sequential so they do not burst the account's request quota.
+  const concurrency = provider === 'gemini' ? 3 : 1;
   for (let offset = 0; offset < batches.length; offset += concurrency) {
     const batchResults = await Promise.all(batches.slice(offset, offset + concurrency).map(async initialBatch => {
     let pendingBatch = initialBatch;
-    let accepted = [];
+    const accepted = new Map();
     let attempts = 0;
     let failures = [];
     while (pendingBatch.length) {
@@ -454,7 +516,7 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
         const returnedSlots = pendingBatch.slice(0, usableCount);
         const preparedQuestions = returned.slice(0, usableCount).map((q, index) => {
           const slot = returnedSlots[index];
-          const source = slot?.sourceTopic;
+          const assignedSource = slot?.sourceTopic;
           const core = String(q.questionCore || '').trim();
           // Bloom levels are optional in the UI. When they are automatic, use
           // the level returned by the model to select a compatible opening
@@ -472,7 +534,17 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
           const continuation = remainder && !/^I\b/.test(remainder) ? `${remainder[0].toLowerCase()}${remainder.slice(1)}` : remainder;
           const stem = `${verb} ${continuation}`.trim();
           const supportingMaterial = String(q.supportingMaterial || '').trim().slice(0, 1400);
-          const text = supportingMaterial ? `${stem}\n${supportingMaterial}` : stem;
+          const text = (supportingMaterial ? `${stem}\n${supportingMaterial}` : stem)
+            .replace(/\s*\(\s*\d+(?:\.\d+)?\s*marks?\s*\)/gi, '')
+            .replace(/\b(?:Each subpart is worth|Each part carries)\s+\d+(?:\.\d+)?\s+marks?\.?/gi, '').trim();
+          // A model may choose a different specific topic in the same unit.
+          // Ground the actual stem in that unit instead of attaching an
+          // unrelated heading to an otherwise valid question.
+          const matchingSources = topics.filter(item => item.unit === assignedSource?.unit)
+            .map(item => ({item, match:subtopicsFor(item.topic).find(part => questionUsesSubtopic(text, part))}))
+            .filter(entry => entry.match);
+          const matchedSource = matchingSources.find(entry => normalize(entry.item.topic) === normalize(assignedSource?.topic)) || matchingSources[0];
+          const source = matchedSource?.item || assignedSource;
           const options = Array.isArray(q.options) ? q.options.map(option => String(option).trim()) : [];
           const answerText = String(q.answer || '').trim();
           const answerLetter = answerText.match(/^([A-D])(?:[).:]|\s|$)/i)?.[1]?.toUpperCase();
@@ -492,15 +564,17 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
             questionType: slot?.marks === 1 ? body.oneMarkType : 'SHORT',
             options: slot?.marks === 1 ? options : [],
             answer: slot?.marks === 1 ? answer : '',
-            ...(source ? { subtopic: normalizeSubtopic(source.topic, q.subtopic, text) } : {}),
+            ...(source ? { subtopic: matchedSource?.match || normalizeSubtopic(source.topic, q.subtopic, text) } : {}),
           };
         });
         const checkedSlots = returnedSlots.map((slot, index) => ({ ...slot, difficulty: preparedQuestions[index]?.difficulty || slot.difficulty }));
         failures = usableCount
           ? checkQuestions(preparedQuestions, checkedSlots, topics, body, selectedUnits)
           : ['The model returned no questions. Retry the remaining slots.'];
+        const perQuestionFailures = preparedQuestions.map((question, index) =>
+          checkQuestions([question], [checkedSlots[index]], topics, body, selectedUnits));
         if (!failures.length && usableCount) {
-          const acceptedPart = preparedQuestions.map(q => {
+          preparedQuestions.forEach((q, index) => {
             const topic = topics.find(item => item.unit === q.unit && normalize(item.topic) === normalize(q.syllabusReference));
             const storedQuestion = { ...q };
             delete storedQuestion.openingVerb;
@@ -508,15 +582,47 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
             delete storedQuestion.supportingMaterial;
             delete storedQuestion.solution;
             if (storedQuestion.questionType === 'SHORT') storedQuestion.answer = '';
-            return { ...storedQuestion, topic: topic.topic, subtopic: q.subtopic.slice(0, 200), bloomSource: 'requested-llm' };
+            accepted.set(returnedSlots[index]._slotIndex, { ...storedQuestion, _slotIndex: returnedSlots[index]._slotIndex, topic: topic.topic, subtopic: q.subtopic.slice(0, 200), bloomSource: 'requested-llm' });
           });
-          accepted.push(...acceptedPart);
           pendingBatch = pendingBatch.slice(usableCount);
           attempts = 0;
           failures = [];
         } else {
+          // Keep questions that already pass and repair only failed slots.
+          // A weak answer should not make the model regenerate the whole batch.
+          let retryIndexes = perQuestionFailures.flatMap((items, index) => items.length ? [index] : []);
+          const duplicatePattern = /^Questions (\d+) and (\d+) are near-duplicates\./;
+          const duplicateFailures = failures.filter(failure => duplicatePattern.test(failure));
+          for (const failure of duplicateFailures) {
+            const match = failure.match(duplicatePattern);
+            retryIndexes.push(Number(match[1]) - 1, Number(match[2]) - 1);
+          }
+          if (usableCount < pendingBatch.length) retryIndexes.push(...Array.from({ length: pendingBatch.length - usableCount }, (_, index) => usableCount + index));
+          retryIndexes = [...new Set(retryIndexes)].filter(index => index >= 0 && index < pendingBatch.length);
+          const normalizeFailure = failure => failure.replace(/\bQuestion \d+\b/g, 'Question #');
+          const individualFailureMessages = new Set(perQuestionFailures.flat().map(normalizeFailure));
+          const unmatchedFailure = failures.some(failure =>
+            !individualFailureMessages.has(normalizeFailure(failure))
+            && !duplicatePattern.test(failure)
+            && !failure.startsWith('Return exactly the requested number of questions.')
+            && !failure.startsWith('Some requested marks/Bloom slots are missing.'));
+          if (!retryIndexes.length || unmatchedFailure) retryIndexes = pendingBatch.map((_, index) => index);
+          preparedQuestions.forEach((q, index) => {
+            if (index >= usableCount || retryIndexes.includes(index)) return;
+            const topic = topics.find(item => item.unit === q.unit && normalize(item.topic) === normalize(q.syllabusReference));
+            const storedQuestion = { ...q };
+            delete storedQuestion.openingVerb;
+            delete storedQuestion.questionCore;
+            delete storedQuestion.supportingMaterial;
+            delete storedQuestion.solution;
+            if (storedQuestion.questionType === 'SHORT') storedQuestion.answer = '';
+            accepted.set(returnedSlots[index]._slotIndex, { ...storedQuestion, _slotIndex: returnedSlots[index]._slotIndex, topic: topic.topic, subtopic: q.subtopic.slice(0, 200), bloomSource: 'requested-llm' });
+          });
           attempts++;
           if (attempts >= 2) throw new HttpError(502, `${providerName(provider)} returned questions that failed quality checks: ${failures.slice(0, 4).join(' ')}`);
+          failures = retryIndexes.flatMap(index => perQuestionFailures[index] || []);
+          if (!failures.length) failures = duplicateFailures.length ? duplicateFailures : ['Return exactly the requested number of questions.'];
+          pendingBatch = retryIndexes.map(index => pendingBatch[index]);
         }
       } catch (error) {
         if (error instanceof HttpError) throw error;
@@ -524,18 +630,19 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
         throw new HttpError(502, `Could not connect to ${providerName(provider)}. Check the service and try again.`);
       } finally { clearTimeout(timeout); }
     }
-    return accepted;
+    return [...accepted.entries()].sort(([left], [right]) => left - right).map(([, question]) => question);
     }));
     generated.push(...batchResults.flat());
   }
   const wholePaperFailures = [
-    ...checkQuestions(generated, plannedSlots.map((slot, index) => ({ ...slot, difficulty: generated[index]?.difficulty || slot.difficulty })), topics, body, selectedUnits),
+    ...checkQuestions(generated, generated.map(question => ({ ...plannedSlots[question._slotIndex], difficulty: question.difficulty })), topics, body, selectedUnits),
     ...checkUnitCoverage(generated, selectedUnits),
   ];
   if (wholePaperFailures.length) throw new HttpError(502, `${providerName(provider)} returned questions that failed quality checks: ${wholePaperFailures.slice(0, 4).join(' ')}`);
   return generated.map((question, index) => {
     const studentQuestion = { ...question };
     delete studentQuestion.answerCheck;
+    delete studentQuestion._slotIndex;
     return { ...studentQuestion, id: `${provider.toUpperCase()}${index + 1}` };
   });
 }

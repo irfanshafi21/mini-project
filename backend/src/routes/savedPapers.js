@@ -7,6 +7,15 @@ import { normalizeName, objectiveFields, validateObjective } from '../validation
 import { toApi } from '../mapper.js';
 import { requireRegisteredSubject } from './subjects.js';
 import { MAX_SYLLABUS_UNITS } from '../unitNumbers.js';
+import { syllabusIdentity } from '../syllabusIdentity.js';
+
+function displayIdentity(paper, title) {
+  if (paper.source !== 'syllabus') return { paper, title };
+  const identity = paper.subjectName ? {} : syllabusIdentity('', paper.fileName);
+  const updated = { ...paper, ...identity };
+  const name = [updated.subjectCode, updated.subjectName].filter(Boolean).join(' ');
+  return { paper: updated, title: name && /unassigned/i.test(title) ? `${name} - Syllabus paper` : title };
+}
 
 const router = Router();
 const subject = z.string().trim().min(1).max(60).transform(normalizeName);
@@ -81,12 +90,12 @@ router.get('/saved', async (req,res) => {
   const filter=where.join(' AND ');
   const total=Number((await query(`SELECT count(*) AS n FROM saved_papers WHERE ${filter}`,params)).rows[0].n);
   const { rows } = await query(`SELECT id,subject,title,created_at,paper FROM saved_papers WHERE ${filter} ORDER BY id DESC LIMIT 20 OFFSET $${params.length+1}`,[...params,(b.page-1)*20]);
-  res.json({ items: rows.map(r=>({id:r.id,subject:r.subject || r.paper.subject || 'UNASSIGNED',title:r.title,createdAt:r.created_at,totalMarks:r.paper.totalMarks,count:r.paper.questions.length,source:r.paper.source})), page:b.page,total });
+  res.json({ items: rows.map(r=>{const {paper,title}=displayIdentity(r.paper,r.title);return {id:r.id,subject:paper.subjectName || r.subject || paper.subject || 'UNASSIGNED',title,createdAt:r.created_at,totalMarks:paper.totalMarks,count:paper.questions.length,source:paper.source}}), page:b.page,total });
 });
 router.get('/saved/:id', async (req,res) => {
   const id=z.coerce.number().int().positive().parse(req.params.id);
   const { rows } = await query('SELECT * FROM saved_papers WHERE id=$1 AND NOT is_deleted',[id]);
   if(!rows.length) throw new HttpError(404,'Saved paper not found.');
-  const r=rows[0];res.json({id:r.id,createdAt:r.created_at,paper:{...r.paper,questions:r.paper.questions.map(withBloom)}});
+  const r=rows[0], {paper,title}=displayIdentity(r.paper,r.title);res.json({id:r.id,createdAt:r.created_at,paper:{...paper,title,questions:paper.questions.map(withBloom)}});
 });
 export default router;

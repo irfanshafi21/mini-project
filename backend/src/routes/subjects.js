@@ -23,6 +23,7 @@ export async function recordGeneratedPaper(subject, count, source) {
 router.get('/:name/overview', async (req, res) => {
   const name = subjectBody.parse({ name: req.params.name }).name;
   const { rows } = await query(`SELECT s.name, s.syllabus_questions, s.bank_questions, s.generated_papers,
+    (SELECT count(*)::int FROM saved_papers p WHERE p.subject = s.name AND NOT p.is_deleted) AS saved_papers,
     count(q.id)::int AS total_questions,
     count(q.id) FILTER (WHERE q.marks = 1)::int AS marks_1,
     count(q.id) FILTER (WHERE q.marks = 2)::int AS marks_2,
@@ -39,7 +40,7 @@ router.get('/:name/overview', async (req, res) => {
   res.json({ subject: row.name, storageTable: storage.rows[0]?.table_name, totalQuestions: row.total_questions,
     byMarks: { 1:row.marks_1, 2: row.marks_2, 5: row.marks_5, 10: row.marks_10, 16: row.marks_16 }, otherMarks: row.other_marks,
     generatedQuestions: syllabusQuestions + bankQuestions, syllabusQuestions, bankQuestions,
-    generatedPapers: Number(row.generated_papers) });
+    generatedPapers: Number(row.generated_papers), savedPapers: Number(row.saved_papers) });
 });
 
 router.post('/', async (req, res) => {

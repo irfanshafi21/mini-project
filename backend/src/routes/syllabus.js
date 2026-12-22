@@ -82,7 +82,8 @@ router.post('/papers/from-syllabus', async (req, res) => {
     Object.assign(result.paper,{repeatCount:repeated,repeatBudget:budget,repeatLimitPercent:20});
   }
   if(body.subject) await recordGeneratedPaper(body.subject, result.paper.questions.length, 'syllabus');
-  const saved = await storePaper(body.subject, `${(body.subject || 'Unassigned').replaceAll('_',' ')} - Syllabus paper`, result.paper.questions, {...result.paper,source:'syllabus'});
+  const paperName=[result.paper.subjectCode,result.paper.subjectName].filter(Boolean).join(' ');
+  const saved = await storePaper(body.subject, `${paperName || body.subject?.replaceAll('_',' ') || body.fileName.replace(/\.[^.]+$/, '').replaceAll('_',' ')} - Syllabus paper`, result.paper.questions, {...result.paper,source:'syllabus'});
   console.info('[Syllabus paper timing]',JSON.stringify({preparationMs:Math.round(generationStartedAt-startedAt),generationMs:Math.round(generatedAt-generationStartedAt),persistenceMs:Math.round(performance.now()-generatedAt),totalMs:Math.round(performance.now()-startedAt),questionCount:result.paper.questions.length,photo:/^image\//.test(body.mimeType),provider:result.paper.model}));
   res.json({ ...result, ...saved, savedUnit: body.unit });
 });

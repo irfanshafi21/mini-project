@@ -34,6 +34,11 @@ test('Roman unit headings and wrapped OCR topic lines retain all unit assignment
   assert.ok(topics.every(item=>!/^9\+3$/.test(item.topic)));
 });
 
+test('mixed Roman heading separators used by the uploaded operating systems PDF',()=>{
+  const topics=syllabusTopics('Unit -I\nOperating Systems Overview:\nComputer System Organization - Resource Management.\nUnit - II\nProcess Management:\nProcess Scheduling - CPU Scheduling.\nUnit III\nProcess Synchronization:\nSemaphores - Monitors.\nUnit - IV\nMemory Management:\nPaging - Demand Paging.\nUnit-V\nStorage Management:\nHDD Scheduling - File System.');
+  assert.deepEqual([...new Set(topics.map(item=>item.unit))],[1,2,3,4,5]);
+});
+
 test('standalone Introduction headings are ignored while their concrete syllabus topics are retained',()=>{
   const topics=syllabusTopics(`Unit - I\nOperating Systems Overview:\nIntroduction - Computer System Organization - Computer System Architecture - Operations - Resource Management - Security and Protection.\nUnit - II\nProcess Scheduling - Interprocess Communication.\nUnit - V\nMass Storage Structure: Overview - HDD Scheduling - File System Implementation.`);
   assert.ok(!topics.some(item=>item.topic==='Introduction'));

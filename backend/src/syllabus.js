@@ -65,8 +65,8 @@ router.post('/papers/from-syllabus', async (req, res) => {
     const history = (await query('SELECT question_hash,signature_hash FROM syllabus_history WHERE subject IS NOT DISTINCT FROM $1 AND syllabus_hash=$2',[body.subject || null,syllabusHash])).rows;
     body.previousQuestionHashes=history.map(r=>r.question_hash);
     body.previousSignatures=history.map(r=>r.signature_hash).filter(Boolean);
-    const provider=(process.env.AI_PROVIDER || 'gemini').toLowerCase();
-    body.reviewedQuestions=['gemini','groq','cerebras'].includes(provider)?[]:(await query(`SELECT question FROM reviewed_examples WHERE review_source IN ('faculty','local') ORDER BY approved_at DESC LIMIT 500`)).rows.map(r=>r.question);
+    const provider='groq';
+    body.reviewedQuestions=['groq'].includes(provider)?[]:(await query(`SELECT question FROM reviewed_examples WHERE review_source IN ('faculty','local') ORDER BY approved_at DESC LIMIT 500`)).rows.map(r=>r.question);
   }
   generationStartedAt=performance.now();
   const result = await generateSyllabusPaper(body);

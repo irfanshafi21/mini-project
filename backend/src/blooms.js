@@ -8,6 +8,10 @@ export function reloadBloomModel(candidate){if(candidate?.labels?.join(',')===BL
 export function getBloomInfo(){return model.report;}
 export function classifyBloom(text){
  const words=String(text || '').toLowerCase().match(/[a-z]+/g) || [];
+ const stem=String(text || '').trim().replace(/^(?:using|based on|given)\b[^,]*,\s*/i,'');
+ const opening=stem.match(/^[a-z]+/i)?.[0]?.toLowerCase();
+ const matches=BLOOM_LEVELS.filter(level=>(BLOOM_VERBS[level] || []).some(verb=>verb.toLowerCase()===opening));
+ if(matches.length===1)return matches[0];
  const features=[...words,...words.slice(1).map((w,i)=>'@'+words[i]+' '+w)];
  return BLOOM_LEVELS.map(level=>({level,score:model.prior[level]+features.reduce((sum,w)=>sum+(model.weights[level][w] || 0),0)})).sort((a,b)=>b.score-a.score)[0].level;
 }

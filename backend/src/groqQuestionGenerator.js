@@ -130,7 +130,7 @@ function schemaFor(topics, slots, body, compactShortAnswers = false, simplified 
   const subtopicNames = [...new Set(scope.flatMap(item => subtopicsFor(item.topic)))];
   const properties = {
     // Keep dynamic syllabus phrases and the full verb vocabulary in the prompt,
-    // not in schema enums. Long enums can exceed Gemini's schema complexity cap.
+    // not in schema enums. Long enums can exceed provider schema complexity caps.
     // The application normalizes and validates both values after generation.
     subtopic: simplified ? { type: 'string' } : { type: 'string', enum: subtopicNames },
     openingVerb: simplified ? { type: 'string' } : { type: 'string', enum: [...new Set(Object.values(questionOpeningVerbs).flat())] },
@@ -282,96 +282,30 @@ function parseStructuredContent(content, provider, metadata = {}) {
   const detail = truncated
     ? 'The response reached its output limit before the JSON was complete.'
     : 'The model response was not valid JSON.';
-  throw new HttpError(502, `${providerName(provider)} could not complete the question data. ${detail} Try fewer questions or a smaller syllabus selection.`);
+  const error = new HttpError(502, `${providerName(provider)} could not complete the question data. ${detail}`);
+  error.invalidQuestionResponse = true;
+  throw error;
 }
 
-const providerName = provider => ({ gemini: 'Gemini', groq: 'Groq', cerebras: 'Cerebras' }[provider] || 'AI provider');
+const providerName = provider => ({ groq: 'Groq', cerebras: 'Cerebras' }[provider] || 'AI provider');
 
-function geminiCompatibleSchema(schema) {
-  if (Array.isArray(schema)) return schema.map(geminiCompatibleSchema);
+function providerCompatibleSchema(schema) {
+  if (Array.isArray(schema)) return schema.map(providerCompatibleSchema);
   if (!schema || typeof schema !== 'object') return schema;
   return Object.fromEntries(Object.entries(schema)
     // responseJsonSchema supports JSON Schema. Drop maxLength because the
     // generated question length is checked by the application after parsing.
     .filter(([key]) => key !== 'maxLength')
-    .map(([key, value]) => [key, geminiCompatibleSchema(value)]));
+    .map(([key, value]) => [key, providerCompatibleSchema(value)]));
+}
+
+function invalidQuestionResponse(message) {
+  const error = new HttpError(502, message);
+  error.invalidQuestionResponse = true;
+  return error;
 }
 
 async function callProvider(prompt, units, slots, body, questionCount, signal, provider) {
-  if (provider === 'gemini') {
-    const keys = [...new Set([
-      process.env.GEMINI_API_KEY,
-      process.env.GEMINI_API_KEY_2,
-      process.env.GEMINI_API_KEY_3,
-      process.env.GEMINI_API_KEY_4,
-      process.env.GEMINI_API_KEY_5,
-      process.env.GEMINI_API_KEY_FALLBACK_1,
-      process.env.GEMINI_API_KEY_FALLBACK_2,
-      process.env.GEMINI_API_KEY_FALLBACK_3,
-      process.env.GEMINI_API_KEY_FALLBACK_4,
-    ].map(key => String(key || '').trim()).filter(Boolean))];
-    const model = (process.env.GEMINI_MODEL || 'gemini-3.8-flash').replace(/^models\//, '');
-    if (!keys.length) throw new HttpError(503, 'Gemini is selected but no Gemini API key is configured in backend/.env.');
-    if (!/^[A-Za-z0-9._-]+$/.test(model)) throw new HttpError(503, 'GEMINI_MODEL contains an invalid model name.');
-    // The prior limit truncated otherwise-valid multi-question JSON responses.
-    const outputLimit = Math.min(16000, 1200 + questionCount * 900 + slots.filter(slot => slot.marks === 1).length * 300);
-    const requestBody = JSON.stringify({
-      systemInstruction: { parts: [{ text: 'You are an expert university examiner. Use only the supplied syllabus as factual source material. Use original GATE-like precision and technical rigor as a quality reference, never copy past questions. State all assumptions and data needed for a unique answer. Follow the Bloom cognitive level and exact difficulty requirements. Scale the amount of required student work to the marks: a 10-mark question may be one substantial task or contain 3–4 separate labelled subparts; mix both formats across the section when possible, and every 16-mark question must contain 4–5; each part must request a distinct connected step. Do not include solutions or answers.' }] },
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.2,
-        maxOutputTokens: outputLimit,
-        responseMimeType: 'application/json',
-        responseJsonSchema: geminiCompatibleSchema(schemaFor(units, slots, body, slots.every(slot => slot.marks !== 1), true)),
-      },
-    });
-    let response;
-    let data = {};
-    let lastNetworkError = false;
-    const failedStatuses = [];
-    for (let keyIndex = 0; keyIndex < keys.length; keyIndex++) {
-      try {
-        response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-          method: 'POST', signal,
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keys[keyIndex] },
-          body: requestBody,
-        });
-        lastNetworkError = false;
-      } catch (error) {
-        if (error.name === 'AbortError' || error.name === 'TimeoutError') throw error;
-        lastNetworkError = true;
-        console.error('[Gemini API network error]', JSON.stringify({ keySlot: keyIndex + 1 }));
-        if (keyIndex + 1 < keys.length) continue;
-        throw new HttpError(503, 'Could not connect to Gemini using the configured API keys. Check the network and try again.');
-      }
-      data = await response.json().catch(() => ({}));
-      if (response.ok) break;
-      failedStatuses.push(response.status);
-      console.error('[Gemini API error]', JSON.stringify({ keySlot: keyIndex + 1, status: response.status, error: data.error }));
-      const retryable = response.status === 401 || response.status === 403 || response.status === 429 || (response.status >= 500 && response.status < 600);
-      if (retryable && keyIndex + 1 < keys.length) continue;
-      break;
-    }
-    if (lastNetworkError) throw new HttpError(503, 'Could not connect to Gemini using the configured API keys. Check the network and try again.');
-    if (!response?.ok) {
-      if (failedStatuses.length && failedStatuses.every(status => status === 401 || status === 403)) throw new HttpError(502, 'Gemini rejected the configured API key(s). Check the Gemini keys in backend/.env.');
-      if (failedStatuses.includes(429)) throw new HttpError(503, 'Gemini quota or rate limit was reached for one or more configured keys. Check the project quotas and try again later.');
-      if (failedStatuses.length && failedStatuses.every(status => status >= 500 && status < 600)) throw new HttpError(503, 'Gemini is temporarily unavailable for the configured API keys. Try again later.');
-      const violations = (data.error?.details || [])
-        .flatMap(detail => detail.fieldViolations || [])
-        .map(item => `${item.field}: ${item.description}`)
-        .join('; ');
-      const reason = String(violations || data.error?.message || '').replace(/\s+/g, ' ').slice(0, 420);
-      throw new HttpError(502, `Gemini question generation failed (HTTP ${response?.status || 'unknown'}).${reason ? ` ${reason}` : ''}`);
-    }
-    const candidate = data.candidates?.[0];
-    const content = candidate?.content?.parts?.map(part => part.text || '').join('');
-    if (typeof content !== 'string' || !content.trim()) {
-      const reason = candidate?.finishReason;
-      throw new HttpError(502, `Gemini returned no question data${reason ? ` (${reason})` : ''}. Try fewer questions or check the syllabus selection.`);
-    }
-    return parseStructuredContent(content, provider, { doneReason: candidate?.finishReason === 'MAX_TOKENS' ? 'length' : undefined });
-  }
   const isCerebras = provider === 'cerebras';
   const label = providerName(provider);
   const model = isCerebras ? (process.env.CEREBRAS_MODEL || 'qwen-3.8-27b') : process.env.GROQ_MODEL;
@@ -389,6 +323,7 @@ async function callProvider(prompt, units, slots, body, questionCount, signal, p
   const requestBody = JSON.stringify({
     model,
     messages: [
+      { role: 'system', content: 'You are an expert university examiner. Use only supplied syllabus evidence. For 10-mark questions mix substantial single tasks and 3–4 labelled subparts. For 16-mark questions use 4–5 labelled subparts. Never include solutions in student-facing questions.' },
       { role: 'user', content: prompt },
     ],
     temperature: 0.2,
@@ -399,7 +334,7 @@ async function callProvider(prompt, units, slots, body, questionCount, signal, p
     // Groq occasionally appends a few otherwise-valid items despite the exact
     // count instruction. The consumer trims to the assigned slots and checks
     // their Bloom level, difficulty, marks and syllabus scope before saving.
-    response_format: { type: 'json_schema', json_schema: { name: 'question_paper', strict: true, schema: geminiCompatibleSchema(schemaFor(units, slots, body, slots.every(slot => slot.marks !== 1), true, slots.length + 2)) } },
+    response_format: { type: 'json_schema', json_schema: { name: 'question_paper', strict: true, schema: providerCompatibleSchema(schemaFor(units, slots, body, slots.every(slot => slot.marks !== 1), true, slots.length + 2)) } },
   });
   let response, data = {}, lastNetworkError = false;
   const providerStartedAt = performance.now();
@@ -438,22 +373,21 @@ async function callProvider(prompt, units, slots, body, questionCount, signal, p
     }
     if (response.status === 400) {
       const reason = String(data.error?.message || '').replace(/\s+/g, ' ').slice(0, 240);
+      if (/generated json|failed_generation|does not match.*schema|does not validate/i.test(reason)) {
+        throw invalidQuestionResponse(`${label} returned incomplete structured question data.`);
+      }
       throw new HttpError(502, `${label} rejected the generation request for model ${model}.${reason ? ` ${reason}` : ' Check model support and generation limits.'}`);
     }
     throw new HttpError(502, `${label} question generation failed (HTTP ${response.status}).`);
   }
   const content = data.choices?.[0]?.message?.content;
-  if (typeof content !== 'string') throw new HttpError(502, `${label} returned an empty question response. Try again.`);
+  if (typeof content !== 'string') throw invalidQuestionResponse(`${label} returned an empty question response.`);
   console.info('[Question batch timing]', JSON.stringify({ provider, model, questionCount, durationMs: Math.round(performance.now() - providerStartedAt), promptTokens: data.usage?.prompt_tokens, completionTokens: data.usage?.completion_tokens }));
   return parseStructuredContent(content, provider, { doneReason: data.choices?.[0]?.finish_reason });
 }
 
 export async function generateGroqQuestions({ body, text, slots, bankQuestions = [] }) {
   return generateQuestionsWithProvider({ body, text, slots, bankQuestions, provider: 'groq' });
-}
-
-export async function generateGeminiQuestions({ body, text, slots, bankQuestions = [] }) {
-  return generateQuestionsWithProvider({ body, text, slots, bankQuestions, provider: 'gemini' });
 }
 
 export async function generateCerebrasQuestions({ body, text, slots, bankQuestions = [] }) {
@@ -493,13 +427,12 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
   // with many long-answer slots. Large 10–15 item schemas were often truncated
   // to just a few questions by the model even when the output-token budget was
   // raised. Batches also let validation retry only the questions that need it.
-  const batchSize = provider === 'gemini' ? Math.min(10, slots.length) : ['groq', 'cerebras'].includes(provider) ? Math.min(5, slots.length) : slots.length;
+  const batchSize = Math.min(3, slots.length);
   const generated = [];
   const batches = Array.from({ length: Math.ceil(plannedSlots.length / batchSize) }, (_, index) =>
     plannedSlots.slice(index * batchSize, (index + 1) * batchSize));
-  // Run a small number of independent Gemini batches together. Keep Groq
-  // batches sequential so they do not burst the account's request quota.
-  const concurrency = provider === 'gemini' ? 3 : 1;
+  // Run batches sequentially to respect the provider's request quota.
+  const concurrency = 1;
   for (let offset = 0; offset < batches.length; offset += concurrency) {
     const batchResults = await Promise.all(batches.slice(offset, offset + concurrency).map(async initialBatch => {
     let pendingBatch = initialBatch;
@@ -508,15 +441,16 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
     let failures = [];
     while (pendingBatch.length) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), provider === 'gemini' ? 120000 : 90000);
+      const timeout = setTimeout(() => controller.abort(), 90000);
       try {
         const response = await callProvider(makePrompt({ body, slots: pendingBatch, topics, bankQuestions, failures }), topics, pendingBatch, body, pendingBatch.length, controller.signal, provider);
-        const returned = Array.isArray(response.questions) ? response.questions : [];
+        const returned = Array.isArray(response?.questions) ? response.questions : [];
         const usableCount = Math.min(returned.length, pendingBatch.length);
         const returnedSlots = pendingBatch.slice(0, usableCount);
         const preparedQuestions = returned.slice(0, usableCount).map((q, index) => {
           const slot = returnedSlots[index];
           const assignedSource = slot?.sourceTopic;
+          q = q && typeof q === 'object' ? q : {};
           const core = String(q.questionCore || '').trim();
           // Bloom levels are optional in the UI. When they are automatic, use
           // the level returned by the model to select a compatible opening
@@ -540,11 +474,8 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
           // A model may choose a different specific topic in the same unit.
           // Ground the actual stem in that unit instead of attaching an
           // unrelated heading to an otherwise valid question.
-          const matchingSources = topics.filter(item => item.unit === assignedSource?.unit)
-            .map(item => ({item, match:subtopicsFor(item.topic).find(part => questionUsesSubtopic(text, part))}))
-            .filter(entry => entry.match);
-          const matchedSource = matchingSources.find(entry => normalize(entry.item.topic) === normalize(assignedSource?.topic)) || matchingSources[0];
-          const source = matchedSource?.item || assignedSource;
+          const source = assignedSource;
+          const matchedSubtopic = source && subtopicsFor(source.topic).find(part => questionUsesSubtopic(text, part));
           const options = Array.isArray(q.options) ? q.options.map(option => String(option).trim()) : [];
           const answerText = String(q.answer || '').trim();
           const answerLetter = answerText.match(/^([A-D])(?:[).:]|\s|$)/i)?.[1]?.toUpperCase();
@@ -564,7 +495,7 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
             questionType: slot?.marks === 1 ? body.oneMarkType : 'SHORT',
             options: slot?.marks === 1 ? options : [],
             answer: slot?.marks === 1 ? answer : '',
-            ...(source ? { subtopic: matchedSource?.match || normalizeSubtopic(source.topic, q.subtopic, text) } : {}),
+            ...(source ? { subtopic: matchedSubtopic || normalizeSubtopic(source.topic, q.subtopic, text) } : {}),
           };
         });
         const checkedSlots = returnedSlots.map((slot, index) => ({ ...slot, difficulty: preparedQuestions[index]?.difficulty || slot.difficulty }));
@@ -619,12 +550,18 @@ async function generateQuestionsWithProvider({ body, text, slots, bankQuestions,
             accepted.set(returnedSlots[index]._slotIndex, { ...storedQuestion, _slotIndex: returnedSlots[index]._slotIndex, topic: topic.topic, subtopic: q.subtopic.slice(0, 200), bloomSource: 'requested-llm' });
           });
           attempts++;
-          if (attempts >= 2) throw new HttpError(502, `${providerName(provider)} returned questions that failed quality checks: ${failures.slice(0, 4).join(' ')}`);
-          failures = retryIndexes.flatMap(index => perQuestionFailures[index] || []);
+          if (attempts >= 3) throw new HttpError(502, `${providerName(provider)} returned questions that failed quality checks: ${failures.slice(0, 4).join(' ')}`);
+          failures = retryIndexes.flatMap((index, retryIndex) => (perQuestionFailures[index] || [])
+            .map(message => message.replace(/\bQuestion \d+\b/g, `Question ${retryIndex + 1}`)));
           if (!failures.length) failures = duplicateFailures.length ? duplicateFailures : ['Return exactly the requested number of questions.'];
           pendingBatch = retryIndexes.map(index => pendingBatch[index]);
         }
       } catch (error) {
+        if (error.invalidQuestionResponse && attempts < 2) {
+          attempts++;
+          failures = ['Return a complete JSON object matching every required field for each requested slot.'];
+          continue;
+        }
         if (error instanceof HttpError) throw error;
         if (error.name === 'AbortError' || error.name === 'TimeoutError') throw new HttpError(504, `${providerName(provider)} question generation timed out. Reduce the question count and try again.`);
         throw new HttpError(502, `Could not connect to ${providerName(provider)}. Check the service and try again.`);

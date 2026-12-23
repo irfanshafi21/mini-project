@@ -67,8 +67,8 @@ test('health check', async () => {
   const r = await call('GET', '/api/health');
   assert.equal(r.status, 200);
   assert.equal(r.body.status, 'ok');
-  assert.equal(r.body.aiProvider, (process.env.AI_PROVIDER || 'gemini').toLowerCase());
-  assert.equal(r.body.model, r.body.aiProvider === 'gemini' ? process.env.GEMINI_MODEL || 'gemini-3.8-flash' : r.body.aiProvider === 'groq' ? process.env.GROQ_MODEL || null : r.body.aiProvider === 'cerebras' ? process.env.CEREBRAS_MODEL || 'qwen-3.8-27b' : 'college-local-classifier-grammar-v2');
+  assert.equal(r.body.aiProvider, 'groq');
+  assert.equal(r.body.model, process.env.GROQ_MODEL || null);
 });
 
 test('health reports Cerebras as the configured provider and model', async () => {

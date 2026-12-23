@@ -64,58 +64,6 @@ export function classifyTopic(text) {
   if(settings.bigrams)for(let i=1;i<words.length;i++)for(let j=0;j<weight;j++)features.push('@'+words[i-1]+' '+words[i]);
   return model.labels.map(label=>({label,score:model.logPrior[label]+features.reduce((n,w)=>n+(model.logLikelihood[label][w]||0),0)})).sort((a,b)=>b.score-a.score)[0].label;
 }
-export async function transcribeSyllabusVisual(data, mimeType) {
-  const keys = [...new Set([
-    process.env.GEMINI_API_KEY,
-    process.env.GEMINI_API_KEY_2,
-    process.env.GEMINI_API_KEY_3,
-    process.env.GEMINI_API_KEY_4,
-    process.env.GEMINI_API_KEY_5,
-    process.env.GEMINI_API_KEY_FALLBACK_1,
-    process.env.GEMINI_API_KEY_FALLBACK_2,
-    process.env.GEMINI_API_KEY_FALLBACK_3,
-    process.env.GEMINI_API_KEY_FALLBACK_4,
-  ].map(key => String(key || '').trim()).filter(Boolean))];
-  const modelName = (process.env.GEMINI_MODEL || 'gemini-3.8-flash').replace(/^models\//, '');
-  if (!keys.length) throw new HttpError(503, 'Reading a scanned syllabus requires a Gemini API key in backend/.env.');
-  if (!/^[A-Za-z0-9._-]+$/.test(modelName)) throw new HttpError(503, 'GEMINI_MODEL contains an invalid model name.');
-  let response, result = {}, timedOut = false;
-  for (let keyIndex = 0; keyIndex < keys.length; keyIndex++) {
-    try {
-      response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(15000),
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keys[keyIndex] },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [
-            { text: 'Read this syllabus document and transcribe only its academic syllabus content, preserving unit headings, topic names, technical terms, equations and values. Exclude book citations, authors, publisher details, page numbers, headers and footers. Do not invent or summarize content. Return plain text only.' },
-            { inlineData: { mimeType, data } },
-          ] }],
-          generationConfig: { temperature: 0, maxOutputTokens: 8192 },
-        }),
-      });
-    } catch (error) {
-      if (error.name === 'AbortError' || error.name === 'TimeoutError') {
-        timedOut = true;
-        continue;
-      }
-      if (keyIndex + 1 === keys.length) {
-        if (timedOut) throw new HttpError(504, 'Gemini timed out while reading the scanned syllabus with the configured keys. Try again, or upload a clearer page image or text-based PDF.');
-        throw new HttpError(503, 'Could not connect to Gemini to read the scanned syllabus. Check the network and try again.');
-      }
-      continue;
-    }
-    result = await response.json().catch(() => ({}));
-    if (response.ok) break;
-    const retryable = response.status === 401 || response.status === 403 || response.status === 429 || response.status >= 500;
-    if (!retryable || keyIndex + 1 === keys.length) {
-      if (response.status === 429) throw new HttpError(503, 'Gemini quota or rate limit was reached while reading the scanned syllabus. Try again later.');
-      throw new HttpError(502, `Gemini could not read the scanned syllabus (HTTP ${response.status}).`);
-    }
-  }
-  if (timedOut && !response?.ok) throw new HttpError(504, 'Gemini timed out while reading the scanned syllabus with the configured keys. Try again, or upload a clearer page image or text-based PDF.');
-  return result.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('\n') || '';
-}
 export async function extractSyllabusText(body) {
   const bytes = Buffer.from(body.data, 'base64');
   if (!bytes.length || bytes.length > 5*1024*1024 || bytes.toString('base64') !== body.data) throw new HttpError(400,'Upload a valid PDF, TXT or syllabus image up to 5 MB.');
@@ -128,7 +76,6 @@ export async function extractSyllabusText(body) {
     catch { text = ''; }
     finally { await parser.destroy(); }
     if (text.trim().length < 30) text=await transcribeWithWindowsOcr(bytes,body.mimeType);
-    if (text.trim().length < 30) text = await transcribeSyllabusVisual(body.data, body.mimeType);
   } else if (body.mimeType === 'text/plain') text=bytes.toString('utf8');
   else if (['image/jpeg', 'image/png', 'image/webp'].includes(body.mimeType)) {
     const validImage = body.mimeType === 'image/jpeg'
@@ -138,14 +85,13 @@ export async function extractSyllabusText(body) {
         : bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WEBP';
     if (!validImage) throw new HttpError(400, 'The uploaded file does not match its image type. Choose a JPEG, PNG or WebP photo.');
     text=await transcribeWithWindowsOcr(bytes,body.mimeType);
-    if(text.trim().length<30)text = await transcribeSyllabusVisual(body.data, body.mimeType);
   }
   else throw new HttpError(400, 'Upload a valid PDF, TXT or syllabus image up to 5 MB.');
   const readableLength=text.trim().length;
   if(readableLength<30) {
     if(body.mimeType === 'application/pdf') throw new HttpError(400,'No readable syllabus text could be recovered from this PDF, even after scanned-page reading. Try a clearer PDF or upload clear page photos (JPG, PNG or WebP).');
     if(body.mimeType === 'text/plain') throw new HttpError(400,`This TXT file contains only ${readableLength} readable characters. Add the syllabus topic lines and try again (minimum 30 characters).`);
-    if(body.mimeType.startsWith('image/')) throw new HttpError(400,'Gemini could not read enough syllabus text from this photo. Upload a clear, well-lit image with the syllabus text filling the frame, or use a text-based PDF/TXT.');
+    if(body.mimeType.startsWith('image/')) throw new HttpError(400,'Local OCR could not read enough syllabus text from this photo. Upload a clear, well-lit image with the syllabus text filling the frame, or use a text-based PDF/TXT.');
     throw new HttpError(400,'No readable syllabus text was found. Upload a text-based PDF/TXT or a clear syllabus photo.');
   }
   if(text.length>100000) throw new HttpError(400,'The extracted syllabus is over 100,000 characters. Upload a smaller file or select a shorter syllabus document.');
